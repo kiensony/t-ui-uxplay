@@ -11,7 +11,7 @@ fn now_playing_cycles_through_cover_ribbons_and_spectrum() {
         Some(ui::Action::CycleVisualizer)
     );
     let mut player = state::Player::default();
-    player.artwork = Some(image::DynamicImage::new_rgb8(16, 16));
+    player.artwork = Some(image::DynamicImage::new_rgb8(16, 16).into());
     let mut spectrum = crate::spectrum::Spectrum::default();
     spectrum.levels[10] = 0.65;
     spectrum.peaks[10] = 0.85;

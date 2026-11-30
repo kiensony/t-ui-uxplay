@@ -631,7 +631,7 @@ fn draw_track(
     };
     let lines = if let Some(track) = &player.track {
         vec![
-            Line::styled(track.title.as_str(), Style::new().fg(colors.text).bold()),
+            Line::styled(track.display_title(), Style::new().fg(colors.text).bold()),
             Line::styled(track.artist.as_str(), Style::new().fg(colors.accent)),
             Line::styled(track.album.as_str(), Style::new().fg(colors.muted)),
         ]
@@ -1136,7 +1136,7 @@ fn settings_dialog_owns_input_and_uses_a_fullscreen_compact_layout() {
     let now = Instant::now();
     let mut player = Player::default();
     player.transport = true;
-    player.artwork = Some(DynamicImage::new_rgb8(10, 10));
+    player.artwork = Some(DynamicImage::new_rgb8(10, 10).into());
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(
         Ok(directory.path().join("settings.json")),

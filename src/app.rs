@@ -1,5 +1,5 @@
 use crate::{
-    Session, dacp, lyrics,
+    Session, dacp, lyrics, media,
     receiver::Receiver,
     settings::{Dialog, Input, Intent, Mode, Settings, Store},
 };
@@ -77,6 +77,12 @@ impl App {
 
     pub fn transport(&self, command: dacp::Command) {
         if self.dialog.is_none() && self.session.player.transport {
+            self.dacp.control(self.session.transport_revision, command);
+        }
+    }
+
+    pub fn native_transport(&self, event: media::Event) {
+        if let Some(command) = self.session.native_command(event) {
             self.dacp.control(self.session.transport_revision, command);
         }
     }
@@ -411,7 +417,7 @@ exec sleep 60
             }),
             now,
         );
-        fixture.app.session.player.artwork = Some(image::DynamicImage::new_rgb8(1, 1));
+        fixture.app.session.player.artwork = Some(image::DynamicImage::new_rgb8(1, 1).into());
         fixture.app.session.player.transport = true;
         fixture.draft_name("音楽 Lounge");
         assert!(fixture.app.session.player.connected);

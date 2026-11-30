@@ -5,6 +5,7 @@ use crate::{
 use image::DynamicImage;
 use std::{
     ops::Range,
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -12,7 +13,7 @@ const ARTWORK_SETTLE: Duration = Duration::from_millis(350);
 const LYRICS_DELAY: Duration = Duration::from_millis(1200);
 const RESUME_FOLLOWING: Duration = Duration::from_secs(8);
 const PROGRESS_STALL: Duration = Duration::from_secs(3);
-const SEEK_TOLERANCE: Duration = Duration::from_millis(1500);
+pub(crate) const SEEK_TOLERANCE: Duration = Duration::from_millis(1500);
 const PROGRESS_INTERVAL_MS: u64 = 1000;
 
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
@@ -20,6 +21,16 @@ pub struct Track {
     pub title: String,
     pub artist: String,
     pub album: String,
+}
+
+impl Track {
+    pub fn display_title(&self) -> &str {
+        if self.title.is_empty() {
+            "AirPlay audio"
+        } else {
+            &self.title
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -95,7 +106,7 @@ pub struct Player {
     pub lyrics_disabled: bool,
     pub track: Option<Track>,
     pub timing: Option<Timing>,
-    pub artwork: Option<DynamicImage>,
+    pub artwork: Option<Arc<DynamicImage>>,
     pub artwork_revision: u64,
     pub visualizer: Option<Visualizer>,
     pub spectrum: Option<Spectrum>,
@@ -121,15 +132,30 @@ impl Player {
         if track == self.track {
             return;
         }
+        // Art and progress can arrive before complete track metadata.
+        let same_item = track.as_ref().is_some_and(|next| {
+            self.track.as_ref().is_none_or(|previous| {
+                previous.title.is_empty()
+                    && (previous.artist.is_empty() || previous.artist == next.artist)
+                    && (previous.album.is_empty() || previous.album == next.album)
+            })
+        });
         let artwork = if track.is_some() {
-            self.pending_artwork.take().map(|(artwork, _)| artwork)
+            let pending = self
+                .pending_artwork
+                .take()
+                .map(|(artwork, _)| Arc::new(artwork));
+            if pending.is_none() && same_item {
+                self.artwork.clone()
+            } else {
+                pending
+            }
         } else {
             self.pending_artwork = None;
             None
         };
         self.replace_artwork(artwork);
-        // A new stream can report progress before it exports its first title.
-        if self.track.is_some() || track.is_none() {
+        if !same_item {
             self.timing = None;
         }
         self.track = track;
@@ -142,6 +168,7 @@ impl Player {
 
     pub fn stream_started(&mut self, now: Instant) {
         self.set_track(None, now);
+        self.replace_artwork(None);
         self.timing = None;
         self.pending_artwork = None;
         self.connected = true;
@@ -149,7 +176,6 @@ impl Player {
 
     pub fn disconnect(&mut self, now: Instant) {
         self.stream_started(now);
-        self.replace_artwork(None);
         self.connected = false;
         self.transport = false;
     }
@@ -198,18 +224,20 @@ impl Player {
     }
 
     pub fn settle_artwork(&mut self, now: Instant) {
-        if self.track.is_some()
-            && self
-                .pending_artwork
-                .as_ref()
-                .is_some_and(|(_, since)| now.duration_since(*since) >= ARTWORK_SETTLE)
+        if self
+            .pending_artwork
+            .as_ref()
+            .is_some_and(|(_, since)| now.duration_since(*since) >= ARTWORK_SETTLE)
         {
-            let artwork = self.pending_artwork.take().map(|(artwork, _)| artwork);
+            let artwork = self
+                .pending_artwork
+                .take()
+                .map(|(artwork, _)| Arc::new(artwork));
             self.replace_artwork(artwork);
         }
     }
 
-    fn replace_artwork(&mut self, artwork: Option<DynamicImage>) {
+    fn replace_artwork(&mut self, artwork: Option<Arc<DynamicImage>>) {
         if self.artwork.is_some() || artwork.is_some() {
             self.artwork_revision += 1;
         }
@@ -221,7 +249,7 @@ impl Player {
             return None;
         }
         let track = self.track.as_ref()?;
-        if track.artist.is_empty() {
+        if track.title.is_empty() || track.artist.is_empty() {
             return None;
         }
         let duration = self
@@ -321,7 +349,13 @@ impl Player {
             Some(Lyrics::Failed) => "Lyrics lookup failed",
             Some(Lyrics::Found { .. }) => unreachable!(),
             None if self.lyrics_disabled => "Online lyrics disabled",
-            None if self.track.is_none() => "Lyrics appear when a track starts",
+            None if self
+                .track
+                .as_ref()
+                .is_none_or(|track| track.title.is_empty()) =>
+            {
+                "Lyrics appear when a track starts"
+            }
             None if self
                 .track
                 .as_ref()

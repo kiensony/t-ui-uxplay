@@ -68,7 +68,7 @@ impl PlayerTerminal {
             );
         })?;
         self.graphics.present(
-            player.artwork.as_ref(),
+            player.artwork.as_deref(),
             player.artwork_revision,
             screen.cover,
         )?;

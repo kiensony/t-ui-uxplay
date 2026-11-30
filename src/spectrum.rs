@@ -55,6 +55,10 @@ impl Monitor {
             .map(|(_, spectrum)| spectrum)
     }
 
+    pub fn last_frame(&self) -> Option<Instant> {
+        self.current.lock().unwrap().map(|(at, _)| at)
+    }
+
     pub fn clear(&self) {
         *self.current.lock().unwrap() = None;
     }

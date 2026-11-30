@@ -6,7 +6,11 @@ use std::{
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, SocketAddr, SocketAddrV6, TcpStream},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -45,6 +49,8 @@ impl Credentials {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Previous,
+    Play,
+    Pause,
     PlayPause,
     Next,
 }
@@ -53,6 +59,8 @@ impl Command {
     fn path(self) -> &'static str {
         match self {
             Self::Previous => "previtem",
+            Self::Play => "play",
+            Self::Pause => "pause",
             Self::PlayPause => "playpause",
             Self::Next => "nextitem",
         }
@@ -211,6 +219,7 @@ enum Message {
 
 pub struct Worker {
     send: Sender<Message>,
+    revision: Arc<AtomicU64>,
     pub availability: Receiver<(u64, bool)>,
 }
 
@@ -218,6 +227,8 @@ impl Worker {
     pub fn spawn() -> io::Result<Self> {
         let (send, inbox) = mpsc::channel();
         let (report, availability) = mpsc::channel();
+        let revision = Arc::new(AtomicU64::new(0));
+        let current = revision.clone();
         thread::Builder::new().name("dacp".into()).spawn(move || {
             let mut session = 0;
             let mut credentials: Option<Credentials> = None;
@@ -239,11 +250,17 @@ impl Worker {
                     }
                     Ok(Message::Session(revision, new_credentials)) => {
                         session = revision;
-                        credentials = new_credentials;
-                        endpoint = None;
-                        next_discovery = Instant::now();
+                        if credentials == new_credentials {
+                            let _ = report.send((session, endpoint.is_some()));
+                        } else {
+                            credentials = new_credentials;
+                            endpoint = None;
+                            next_discovery = Instant::now();
+                        }
                     }
-                    Ok(Message::Control(revision, command)) if revision == session => {
+                    Ok(Message::Control(revision, command))
+                        if revision == session && revision == current.load(Ordering::Relaxed) =>
+                    {
                         if let (Some(address), Some(credentials)) = (endpoint, credentials.as_ref())
                             && control(address, credentials, command).is_err()
                         {
@@ -256,10 +273,15 @@ impl Worker {
                 }
             }
         })?;
-        Ok(Self { send, availability })
+        Ok(Self {
+            send,
+            revision,
+            availability,
+        })
     }
 
     pub fn session(&self, revision: u64, credentials: Option<Credentials>) {
+        self.revision.store(revision, Ordering::Relaxed);
         let _ = self.send.send(Message::Session(revision, credentials));
     }
 
@@ -292,6 +314,15 @@ mod tests {
         assert!(is_sender("iTunes_Ctrl_000B1", "b1"));
         assert!(!is_sender("iTunes_Ctrl_000B1", "b2"));
         assert!(!is_sender("Other_Ctrl_000B1", "b1"));
+    }
+
+    #[test]
+    fn native_transport_commands_use_distinct_dacp_paths() {
+        assert_eq!(Command::Play.path(), "play");
+        assert_eq!(Command::Pause.path(), "pause");
+        assert_eq!(Command::PlayPause.path(), "playpause");
+        assert_eq!(Command::Next.path(), "nextitem");
+        assert_eq!(Command::Previous.path(), "previtem");
     }
 
     #[test]

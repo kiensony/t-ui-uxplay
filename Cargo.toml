@@ -17,6 +17,7 @@ rustfft = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+tokio = { version = "1", features = ["sync"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 yaml_serde = "0.10.7"
@@ -30,3 +31,31 @@ mdns-sd = { version = "0.22", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 tokio = { version = "1", features = ["io-util", "net", "rt", "time"] }
+windows = { version = "0.61", features = [
+    "Foundation",
+    "Media",
+    "Storage_Streams",
+    "Win32_System_Com",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mpris-server = "0.9"
+tokio = { version = "1", features = ["time", "rt"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "NSApplication", "NSEvent", "NSGraphicsContext", "NSImage", "NSResponder", "NSRunningApplication",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGSession"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "block2", "NSData", "NSDate", "NSDictionary", "NSGeometry", "NSString", "NSTimer", "NSValue",
+] }
+objc2-media-player = { version = "0.3", default-features = false, features = [
+    "std", "block2", "objc2-app-kit", "objc2-core-foundation", "MPMediaItem", "MPNowPlayingInfoCenter",
+    "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent",
+] }

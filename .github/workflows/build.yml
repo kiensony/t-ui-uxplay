@@ -141,6 +141,13 @@ jobs:
           cargo +"$RUST_VERSION" test --locked --target "$TARGET"
           cargo +"$RUST_VERSION" build --locked --target "$TARGET" --release
 
+      - name: Test Linux media controls on a private D-Bus session
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: dbus-run-session -- cargo +"$RUST_VERSION" test --locked --target "$TARGET" private_dbus_media_session -- --ignored
+
       - name: Package the Unix binary
         if: runner.os != 'Windows'
         shell: bash
@@ -151,6 +158,10 @@ jobs:
           install -m 755 "target/$TARGET/release/t-ui-uxplay" package/t-ui-uxplay
           cp README.md package/
           package/t-ui-uxplay --version
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            plutil -lint assets/Info.plist
+            otool -l package/t-ui-uxplay | grep -F 'sectname __info_plist'
+          fi
           tar -czf "dist/t-ui-uxplay-$TARGET.tar.gz" -C package README.md t-ui-uxplay uxplay
 
       - name: Package the Windows binary

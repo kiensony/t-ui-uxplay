@@ -295,7 +295,7 @@ pub fn metadata(data: &[u8]) -> Option<Option<Track>> {
             _ => {}
         }
     }
-    Some((!track.title.is_empty()).then_some(track))
+    Some((track != Track::default()).then_some(track))
 }
 
 pub fn clean_text(text: &str) -> String {

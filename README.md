@@ -63,6 +63,8 @@ On Windows, a custom UxPlay executable needs UTF-8 command-line support for Unic
 2. Start a song. Album art uses Kitty graphics in Kitty and Ghostty, colored character cells in other terminals, and a text layout when the window is narrow.
 3. Use the controls below the artwork or track details. They become available when the sender’s local DACP service resolves.
 
+While an AirPlay stream is connected, t-ui-uxplay also appears in the Windows media flyout, macOS Control Center’s Now Playing panel, and Linux desktops with MPRIS support. Use Play, Pause, Next, and Previous there or use the media keys your desktop routes to the player. Native controls work while the terminal is in the background or Settings is open. The card stays visible while paused and while DACP controls are unavailable.
+
 | Key | Action |
 | --- | --- |
 | `p` | Previous |
@@ -106,12 +108,17 @@ The activity card includes the song title, artist, and available timing. While c
 ## Verify
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo +1.88.0 fmt --check
+cargo +1.88.0 clippy --locked --all-targets -- -D warnings
+cargo +1.88.0 test --locked
+cargo +1.88.0 build --locked --release
 ```
 
+On Linux, run the MPRIS integration test with `dbus-run-session -- cargo +1.88.0 test --locked private_dbus_media_session -- --ignored`.
+
 Before release, stream Apple Music from an iPhone on the same network. On Linux, macOS, and Windows, rename the speaker from Settings, reconnect under the new name, and use Previous, Play/Pause, and Next. Verify audio playback, track changes, artwork, pause and seek alignment, and cleanup when the sender disconnects. Check artwork in a Kitty graphics terminal and a fallback terminal.
+
+Use the packaged binaries in Windows Terminal, on an Intel Mac, on an Apple Silicon Mac, and in an MPRIS desktop session. With a DACP-capable sender, test the desktop buttons and hardware media keys while another app has focus and while Settings is open. Pause and resume on the sender, change tracks and artwork, and confirm the desktop card disappears on disconnect, rename, and quit.
 
 With a Discord application ID and icon configured, view the Playing activity from another Discord account. Verify a catalogued album shows its cover and a track with no matching cover shows the app icon. Disconnect the sender and check that the track details clear and the app icon returns. Verify the activity clears when sharing is turned off or the receiver quits.
 
