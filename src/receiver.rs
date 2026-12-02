@@ -287,15 +287,20 @@ pub fn metadata(data: &[u8]) -> Option<Option<Track>> {
     // Stock UxPlay writes strlen + 1, so the NUL is the record's commit marker.
     let text = std::str::from_utf8(data.strip_suffix(b"\0")?).ok()?;
     let mut track = Track::default();
+    // An explicit empty record clears the track. A setup marker or a record
+    // containing only other tags (e.g. Composer) leaves it untouched.
+    let mut updated = text.is_empty();
     for (tag, value) in text.lines().filter_map(|line| line.split_once(": ")) {
-        match tag {
-            "Title" => track.title = clean_text(value),
-            "Artist" => track.artist = clean_text(value),
-            "Album" => track.album = clean_text(value),
-            _ => {}
-        }
+        let field = match tag {
+            "Title" => &mut track.title,
+            "Artist" => &mut track.artist,
+            "Album" => &mut track.album,
+            _ => continue,
+        };
+        *field = clean_text(value);
+        updated = true;
     }
-    Some((track != Track::default()).then_some(track))
+    updated.then_some((track != Track::default()).then_some(track))
 }
 
 pub fn clean_text(text: &str) -> String {
@@ -349,10 +354,11 @@ impl Exports {
     }
 
     pub fn artwork(&mut self) -> Option<Option<DynamicImage>> {
-        self.artwork
-            .read(MAX_ART_BYTES)?
-            .as_deref()
-            .and_then(decode_cover)
+        match self.artwork.read(MAX_ART_BYTES)? {
+            // The single-pixel setup placeholder carries no new cover.
+            Some(data) => decode_cover(&data)?.map(Some),
+            None => Some(None),
+        }
     }
 
     pub fn credentials(&mut self) -> Option<Option<Credentials>> {
@@ -523,6 +529,50 @@ mod tests {
         assert_eq!(export.stamp.as_ref().map(|stamp| stamp.size), Some(9));
         fs::write(&path, b"fit").unwrap();
         assert_eq!(export.read(4).unwrap().unwrap(), b"fit");
+    }
+
+    #[test]
+    fn stream_setup_placeholders_leave_early_metadata_and_art_untouched() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut exports = Exports::new(directory.path());
+        fs::write(&exports.metadata.path, b"no data\n\0").unwrap();
+        fs::write(
+            &exports.artwork.path,
+            include_bytes!("../tests/fixtures/empty.png"),
+        )
+        .unwrap();
+        assert!(exports.track().is_none());
+        assert!(exports.artwork().is_none());
+
+        fs::write(&exports.metadata.path, b"Composer: Bill Evans\n\0").unwrap();
+        assert!(exports.track().is_none());
+        fs::write(&exports.metadata.path, b"Title: \nArtist: \nAlbum: \n\0").unwrap();
+        assert_eq!(exports.track(), Some(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changing_senders_discards_progress_queued_before_discovery_of_the_new_sender() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 30"]);
+        let mut receiver = Receiver::start(command, "Test").unwrap();
+        let (send, logs) = mpsc::channel();
+        receiver.logs = logs;
+        let now = Instant::now();
+        let worker = crate::dacp::Worker::spawn().unwrap();
+        let mut session = crate::Session::default();
+        session.start_stream(&worker);
+        fs::write(&receiver.exports.dacp.path, b"AB\n1234\n").unwrap();
+        session.poll_receiver(&mut receiver, &worker, now).unwrap();
+        send.send(LogRecord {
+            event: LogEvent::Progress(57, 180),
+            received_at: now,
+            wall_time: SystemTime::now(),
+        })
+        .unwrap();
+        fs::write(&receiver.exports.dacp.path, b"CD\n5678\n").unwrap();
+        session.poll_receiver(&mut receiver, &worker, now).unwrap();
+        assert!(session.player.timing.is_none());
     }
 
     #[test]

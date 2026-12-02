@@ -119,6 +119,9 @@ fn run_terminal(options: Options, media: media::Client) -> Result<()> {
         for event in media.events() {
             app.native_transport(event);
         }
+        if let Some(dialog) = &mut app.dialog {
+            dialog.media_error = media.diagnostic();
+        }
         sharing.sync(
             &mut app.session.player,
             &discord,
@@ -189,6 +192,8 @@ struct Session {
     player: Player,
     sender_connected: bool,
     diagnostic: Option<String>,
+    // A sender can temporarily withdraw its DACP credentials during a stream.
+    sender_id: Option<String>,
     credentials: Option<dacp::Credentials>,
     transport_revision: u64,
     stream_revision: u64,
@@ -220,9 +225,8 @@ impl Session {
                 }
                 LogEvent::StreamStarted => {
                     self.sender_connected = true;
-                    self.start_stream(dacp, now);
+                    self.start_stream(dacp);
                     receiver.spectrum.clear();
-                    progress = None;
                 }
                 LogEvent::StreamStopped | LogEvent::Disconnected => {
                     if log.event == LogEvent::Disconnected {
@@ -259,6 +263,13 @@ impl Session {
 
         if self.player.connected {
             // Export writes can reach disk before their connection log is delivered.
+            if let Some(credentials) = receiver.exports.credentials()
+                && self.set_credentials(dacp, credentials, now)
+            {
+                // Queued samples may belong to the outgoing sender.
+                progress = None;
+                receiver.spectrum.clear();
+            }
             if let Some(track) = receiver.exports.track() {
                 self.player.set_track(track, now);
             }
@@ -269,16 +280,13 @@ impl Session {
             if let Some(art) = receiver.exports.artwork() {
                 self.player.stage_artwork(art, now);
             }
-            if let Some(credentials) = receiver.exports.credentials() {
-                self.set_credentials(dacp, credentials);
-            }
             self.player.settle_artwork(now);
         }
 
-        for (revision, available) in dacp.availability.try_iter() {
-            if revision == self.transport_revision {
-                self.player.transport = available;
-            }
+        if let Some((revision, available)) = dacp.take_availability()
+            && revision == self.transport_revision
+        {
+            self.player.transport = available;
         }
         self.last_audio = receiver.spectrum.last_frame();
         Ok(advertised)
@@ -294,7 +302,7 @@ impl Session {
         self.diagnostic = None;
     }
 
-    fn start_stream(&mut self, dacp: &dacp::Worker, now: Instant) {
+    fn start_stream(&mut self, dacp: &dacp::Worker) {
         if self.playback.is_some() && self.credentials.is_some() {
             // A sender can renegotiate audio without rewriting its DACP export.
             self.revise_transport(dacp);
@@ -302,14 +310,15 @@ impl Session {
         self.stream_revision += 1;
         self.playback = Some(media::Playback::default());
         self.last_audio = None;
-        self.player.stream_started(now);
+        self.player.connected = true;
     }
 
     fn stop_stream(&mut self, dacp: &dacp::Worker, now: Instant) {
         self.playback = None;
         self.last_audio = None;
+        self.sender_id = None;
         self.player.disconnect(now);
-        self.set_credentials(dacp, None);
+        self.set_credentials(dacp, None, now);
     }
 
     fn media_target(&self) -> media::Target {
@@ -338,11 +347,32 @@ impl Session {
             .then_some(event.command)
     }
 
-    fn set_credentials(&mut self, worker: &dacp::Worker, credentials: Option<dacp::Credentials>) {
-        if credentials != self.credentials {
-            self.credentials = credentials;
-            self.revise_transport(worker);
+    fn set_credentials(
+        &mut self,
+        worker: &dacp::Worker,
+        credentials: Option<dacp::Credentials>,
+        now: Instant,
+    ) -> bool {
+        if self.credentials == credentials {
+            return false;
         }
+        let mut sender_changed = false;
+        if let Some(next) = &credentials {
+            sender_changed = self
+                .sender_id
+                .as_ref()
+                .is_some_and(|id| !dacp::same_sender_id(id, &next.id));
+            self.sender_id = Some(next.id.clone());
+        }
+        if sender_changed {
+            self.player.clear_track(now);
+            if let Some(playback) = &mut self.playback {
+                *playback = media::Playback::default();
+            }
+        }
+        self.credentials = credentials;
+        self.revise_transport(worker);
+        sender_changed
     }
 
     fn revise_transport(&mut self, worker: &dacp::Worker) {
@@ -419,7 +449,7 @@ mod tests {
         session.player.connected = true;
         assert!(session.media_snapshot(now).is_none());
 
-        session.start_stream(&worker, now);
+        session.start_stream(&worker);
         let initial = session.media_snapshot(now).unwrap();
         assert_eq!(initial.track.display_title(), "AirPlay audio");
         assert!(!initial.playing);
@@ -430,7 +460,7 @@ mod tests {
         };
         assert_eq!(session.native_command(event.clone()), None);
 
-        session.set_credentials(&worker, dacp::Credentials::parse(b"AB\n1234\n"));
+        session.set_credentials(&worker, dacp::Credentials::parse(b"AB\n1234\n"), now);
         session.player.transport = true;
         let first_sender = media::Event {
             target: session.media_target(),
@@ -441,7 +471,7 @@ mod tests {
             Some(dacp::Command::Pause)
         );
 
-        session.set_credentials(&worker, dacp::Credentials::parse(b"AC\n6789\n"));
+        session.set_credentials(&worker, dacp::Credentials::parse(b"AC\n6789\n"), now);
         assert!(!session.media_snapshot(now).unwrap().can_control);
         session.player.transport = true;
         assert_eq!(session.native_command(first_sender), None);
@@ -454,8 +484,8 @@ mod tests {
 
         session.reset_receiver(&worker, now);
         assert!(session.media_snapshot(now).is_none());
-        session.start_stream(&worker, now);
-        session.set_credentials(&worker, dacp::Credentials::parse(b"AC\n6789\n"));
+        session.start_stream(&worker);
+        session.set_credentials(&worker, dacp::Credentials::parse(b"AC\n6789\n"), now);
         session.player.transport = true;
         assert_eq!(session.native_command(second_sender), None);
         assert_eq!(session.native_command(event), None);
@@ -463,20 +493,51 @@ mod tests {
     }
 
     #[test]
+    fn audio_setup_keeps_early_track_data_until_the_sender_changes() {
+        let worker = dacp::Worker::spawn().unwrap();
+        let now = Instant::now();
+        let mut session = Session::default();
+        session.player.connected = true;
+        session.set_credentials(&worker, dacp::Credentials::parse(b"AB\n1234\n"), now);
+        session
+            .player
+            .set_track(receiver::metadata(b"Title: Early Song\n\0").unwrap(), now);
+        session.player.progress(12, 180, now, std::time::UNIX_EPOCH);
+        session
+            .player
+            .stage_artwork(Some(image::DynamicImage::new_rgb8(2, 2)), now);
+        session.start_stream(&worker);
+        session.player.settle_artwork(now + Duration::from_secs(1));
+        let snapshot = session.media_snapshot(now).unwrap();
+        assert_eq!(snapshot.track.title, "Early Song");
+        assert!(snapshot.artwork.is_some());
+        assert_eq!(session.player.timing.unwrap().position, 12);
+
+        session.set_credentials(&worker, dacp::Credentials::parse(b"00ab\n5678\n"), now);
+        assert!(session.player.track.is_some());
+        session.set_credentials(&worker, None, now);
+        assert!(session.player.track.is_some());
+        session.set_credentials(&worker, dacp::Credentials::parse(b"CD\n5678\n"), now);
+        assert!(session.player.track.is_none());
+        assert!(session.player.timing.is_none());
+        assert!(session.player.artwork.is_none());
+    }
+
+    #[test]
     fn audio_setup_preserves_the_current_sender_and_invalidates_old_callbacks() {
         let worker = dacp::Worker::spawn().unwrap();
         let mut session = Session::default();
         let now = Instant::now();
-        session.start_stream(&worker, now);
+        session.start_stream(&worker);
         let credentials = dacp::Credentials::parse(b"AB\n1234\n");
-        session.set_credentials(&worker, credentials.clone());
+        session.set_credentials(&worker, credentials.clone(), now);
         session.player.transport = true;
         let first = media::Event {
             target: session.media_target(),
             command: dacp::Command::Play,
         };
 
-        session.start_stream(&worker, now);
+        session.start_stream(&worker);
         assert!(session.credentials == credentials);
         assert_ne!(session.media_target().stream, first.target.stream);
         session.player.transport = true;
@@ -497,7 +558,7 @@ mod tests {
         let worker = dacp::Worker::spawn().unwrap();
         let mut session = Session::default();
         let now = Instant::now();
-        session.start_stream(&worker, now);
+        session.start_stream(&worker);
         session.player.set_track(
             receiver::metadata(b"Artist: Test Artist\nAlbum: Test Album\n\0").unwrap(),
             now,
@@ -527,7 +588,7 @@ mod tests {
 
         session.stop_stream(&worker, now);
         assert!(session.media_snapshot(now).is_none());
-        session.start_stream(&worker, now);
+        session.start_stream(&worker);
         session
             .player
             .stage_artwork(Some(image::DynamicImage::new_rgb8(3, 3)), now);

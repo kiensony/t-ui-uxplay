@@ -65,6 +65,8 @@ On Windows, a custom UxPlay executable needs UTF-8 command-line support for Unic
 
 While an AirPlay stream is connected, t-ui-uxplay also appears in the Windows media flyout, macOS Control Center’s Now Playing panel, and Linux desktops with MPRIS support. Use Play, Pause, Next, and Previous there or use the media keys your desktop routes to the player. Native controls work while the terminal is in the background or Settings is open. The card stays visible while paused and while DACP controls are unavailable.
 
+On Windows, the player retries if the media flyout rejects an update. Open **Settings** to see the error while it retries.
+
 | Key | Action |
 | --- | --- |
 | `p` | Previous |
@@ -83,11 +85,13 @@ The Ribbons preset uses the live AirPlay audio to rotate and warp neon trails. S
 
 Click **Settings** or press `s`. Use `Tab` and `Shift+Tab` to move between fields, `Enter` to activate a field, and `Esc` to discard the draft. Enter a speaker name of up to 50 UTF-8 bytes. Choose **Save** to apply your changes. A rename restarts AirPlay and asks for confirmation if a sender is connected. Then reconnect using the new name.
 
+If the receiver is still starting after ten seconds, open **Settings** to see the error. Choose **Save & retry** to start it again with the same name.
+
 **Color palette** starts on **Default**. Click the field or press `Enter` to cycle through **Femboy** (soft pink and light blue), **Transgirl** (deep pink and royal blue), and **Default**. The player and visualizers preview each choice. Choose **Save** to use it in future sessions.
 
 **Online lyrics** starts On and **Default view** starts on Cover. Settings are stored in `t-ui-uxplay/settings.json` under `$XDG_CONFIG_HOME` (or `~/.config`) on Linux, `~/Library/Application Support` on macOS, and `%APPDATA%` on Windows. `--name`, `--no-online-lyrics`, and `--discord-app-id` override and lock their corresponding fields for that launch.
 
-LRCLIB lookups send the title, artist, album, and available duration. If the first result has line timings, the player also checks for word timings on a release with the same song, artist, and a similar duration. Results are cached until the player quits. Turn **Online lyrics** off to clear the panel and stop lookups.
+LRCLIB lookups send the title, artist, album, and available duration. If the first result has line timings, the player also checks for word timings on a release with the same song, artist, and a similar duration. If a lookup fails temporarily, the player retries while the song is current, starting after two seconds and waiting up to a minute between attempts. Matches and missing results are cached until the player quits. Turn **Online lyrics** off to clear the panel and stop lookups.
 
 The lyrics panel shows **Word sync** when the words can light up progressively as they’re sung and **Line sync** when only line timings are available. UxPlay reports whole-second progress. The player compensates for rounding, estimates playback between updates, and holds the estimate when updates stop. If lyrics still lag, press `]` to advance them by 250 ms. Press `[` to move them later. The adjustment lasts for the current run. With no timing, lyrics stay in a scrollable text view. After scrolling synced lyrics, automatic following resumes after eight seconds. [LRCLIB lyrics formats](https://lrclib.net/docs#lyrics-record-fields)
 

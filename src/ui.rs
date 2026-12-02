@@ -1,14 +1,16 @@
 mod colors;
+mod lyric_layout;
 
 use crate::{
     dacp::Command,
     settings::{Dialog, Field, Input, Mode, Palette},
     spectrum::{BAND_COUNT, Spectrum},
-    state::{Player, PresenceStatus, Visualizer, format_time},
+    state::{LyricLines, Player, PresenceStatus, Visualizer, format_time},
 };
 use colors::Colors;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use image::{DynamicImage, imageops::FilterType};
+use image::{DynamicImage, RgbaImage, imageops::FilterType};
+use lyric_layout::LyricLayout;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
@@ -20,11 +22,49 @@ use ratatui::{
         canvas::{Canvas, Line as CanvasLine},
     },
 };
-use std::{borrow::Cow, f64::consts::TAU, ops::Range, time::Instant};
+use std::{borrow::Cow, f64::consts::TAU, time::Instant};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const LYRIC_SYNC_STEP_MS: i64 = 250;
+
+pub struct Renderer {
+    native_graphics: bool,
+    artwork_revision: u64,
+    cover: Option<RgbaImage>,
+    lyrics_revision: u64,
+    lyrics: Option<LyricLayout>,
+}
+
+impl Renderer {
+    pub fn new(native_graphics: bool) -> Self {
+        Self {
+            native_graphics,
+            artwork_revision: 0,
+            cover: None,
+            lyrics_revision: 0,
+            lyrics: None,
+        }
+    }
+
+    fn cover_pixels(&mut self, image: &DynamicImage, area: Rect) -> &RgbaImage {
+        let size = (u32::from(area.width), u32::from(area.height) * 2);
+        if self
+            .cover
+            .as_ref()
+            .is_some_and(|pixels| pixels.dimensions() != size)
+        {
+            self.cover = None;
+        }
+        self.cover.get_or_insert_with(|| {
+            #[cfg(test)]
+            COVER_RESIZES.with(|count| count.set(count.get() + 1));
+            image
+                .resize_exact(size.0, size.1, FilterType::Triangle)
+                .to_rgba8()
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -132,11 +172,19 @@ pub fn draw(
     frame: &mut Frame,
     player: &Player,
     name: &str,
-    native_graphics: bool,
+    renderer: &mut Renderer,
     now: Instant,
     dialog: Option<&Dialog>,
     palette: Palette,
 ) -> Screen {
+    if renderer.artwork_revision != player.artwork_revision || player.artwork.is_none() {
+        renderer.artwork_revision = player.artwork_revision;
+        renderer.cover = None;
+    }
+    if renderer.lyrics_revision != player.lyrics_revision || player.lyrics.is_none() {
+        renderer.lyrics_revision = player.lyrics_revision;
+        renderer.lyrics = None;
+    }
     let colors = dialog
         .map_or(palette, |dialog| dialog.draft.palette)
         .colors();
@@ -217,10 +265,11 @@ pub fn draw(
         (track, lyrics)
     };
 
-    let (cover, buttons) = draw_track(colors, frame, player, name, track, wide, native_graphics);
+    let (cover, buttons) = draw_track(colors, frame, player, name, track, wide, renderer);
     screen.cover = cover;
     screen.buttons[..3].copy_from_slice(&buttons);
-    (screen.scroll_top, screen.scroll_max) = draw_lyrics(colors, frame, player, lyrics, now);
+    (screen.scroll_top, screen.scroll_max) =
+        draw_lyrics(colors, frame, player, lyrics, now, &mut renderer.lyrics);
     if let Some(dialog) = dialog {
         let area = frame.area();
         let area = Rect::new(
@@ -561,6 +610,9 @@ fn draw_notice(colors: &Colors, frame: &mut Frame, dialog: &Dialog, unavailable:
     if let Some(error) = &dialog.error {
         lines.extend(error.lines().map(Line::from));
     }
+    if let Some(error) = &dialog.media_error {
+        lines.push(Line::from(error.as_str()));
+    }
     frame.render_widget(
         Paragraph::new(lines)
             .style(Style::new().fg(colors.warning))
@@ -602,7 +654,7 @@ fn draw_track(
     name: &str,
     area: Rect,
     wide: bool,
-    native_graphics: bool,
+    renderer: &mut Renderer,
 ) -> (Option<Rect>, [Rect; 3]) {
     let title = match player.visualizer {
         Some(Visualizer::Ribbons) => " Now Playing · Ribbons ",
@@ -665,10 +717,11 @@ fn draw_track(
     }
     if let Some(image) = &player.artwork {
         let cover = fit_cover(media, image);
-        if native_graphics {
+        if renderer.native_graphics {
             return (Some(cover), buttons);
         }
-        draw_half_blocks(colors, frame, image, cover);
+        let pixels = renderer.cover_pixels(image, cover);
+        draw_half_blocks(colors, frame, pixels, cover);
     } else if player.track.is_some() {
         let line = Rect::new(media.x, media.bottom() - 1, media.width, 1);
         frame.render_widget(
@@ -834,14 +887,7 @@ fn fit_cover(area: Rect, image: &DynamicImage) -> Rect {
     )
 }
 
-fn draw_half_blocks(colors: &Colors, frame: &mut Frame, image: &DynamicImage, area: Rect) {
-    let pixels = image
-        .resize_exact(
-            u32::from(area.width),
-            u32::from(area.height) * 2,
-            FilterType::Triangle,
-        )
-        .to_rgba8();
+fn draw_half_blocks(colors: &Colors, frame: &mut Frame, pixels: &RgbaImage, area: Rect) {
     for y in 0..area.height {
         for x in 0..area.width {
             let rgb = |row| {
@@ -867,10 +913,21 @@ fn draw_lyrics(
     player: &Player,
     area: Rect,
     now: Instant,
+    cached: &mut Option<LyricLayout>,
 ) -> (usize, usize) {
     let view = player.lyric_view(now);
+    let synced = matches!(view.lines, LyricLines::Synced(_));
+    if cached
+        .as_ref()
+        .is_some_and(|layout| layout.sync_label.is_some() != synced)
+    {
+        *cached = None;
+    }
+    let sync_label = cached
+        .as_ref()
+        .map_or_else(|| view.lines.sync_label(), |layout| layout.sync_label);
     let mut title = String::from(" Lyrics");
-    if let Some(sync) = view.sync_label {
+    if let Some(sync) = sync_label {
         title.push_str(" · ");
         title.push_str(sync);
     }
@@ -890,6 +947,7 @@ fn draw_lyrics(
     }
 
     if let Some(message) = view.message {
+        *cached = None;
         frame.render_widget(
             Paragraph::new(message).style(Style::new().fg(colors.muted)),
             inner,
@@ -897,108 +955,161 @@ fn draw_lyrics(
         return (0, 0);
     }
 
-    let mut rows = Vec::new();
-    let mut active_row = None;
-    let normal = Style::new().fg(colors.muted);
-    let highlight_style = Style::new().fg(colors.accent).add_modifier(Modifier::BOLD);
-    for (index, lyric) in view.lines.into_iter().enumerate() {
-        let active = view.active == Some(index);
-        let focus = view
-            .highlight
-            .as_ref()
-            .or(view.lit.last())
-            .filter(|_| active);
-        let lit = if active { view.lit.as_slice() } else { &[] };
-        let (wrapped, focused_row) = wrap_lyric(
-            lyric,
-            usize::from(inner.width),
-            normal,
-            focus,
-            lit,
-            highlight_style,
-        );
-        if active {
-            active_row = Some(rows.len() + focused_row.unwrap_or_default());
-        }
-        rows.extend(wrapped);
+    if cached
+        .as_ref()
+        .is_some_and(|layout| layout.width != inner.width)
+    {
+        *cached = None;
     }
+    let layout =
+        cached.get_or_insert_with(|| LyricLayout::new(view.lines, inner.width, sync_label));
+    let focus = view.highlight.as_ref().or(view.lit.last());
     let height = usize::from(inner.height);
-    let max = rows.len().saturating_sub(height);
+    let max = layout.rows.len().saturating_sub(height);
     let top = view
         .scroll
-        .unwrap_or_else(|| active_row.unwrap_or_default().saturating_sub(height / 2))
+        .unwrap_or_else(|| {
+            view.active.map_or(0, |line| {
+                layout.focused_row(line, focus).saturating_sub(height / 2)
+            })
+        })
         .min(max);
-    let visible: Vec<_> = rows.into_iter().skip(top).take(height).collect();
+    let normal = Style::new().fg(colors.muted);
+    let highlight = Style::new().fg(colors.accent).add_modifier(Modifier::BOLD);
+    let visible: Vec<_> = layout
+        .rows
+        .iter()
+        .skip(top)
+        .take(height)
+        .map(|row| {
+            let lit = if Some(row.line) == view.active {
+                view.lit.as_slice()
+            } else {
+                &[]
+            };
+            row.styled(view.lines.text(row.line), normal, lit, highlight)
+        })
+        .collect();
     frame.render_widget(Paragraph::new(visible), inner);
     (top, max)
 }
 
-fn wrap_lyric(
-    text: &str,
-    width: usize,
-    normal: Style,
-    focus: Option<&Range<usize>>,
-    lit: &[Range<usize>],
-    highlight_style: Style,
-) -> (Vec<Line<'static>>, Option<usize>) {
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut used = 0;
-    let mut offset = 0;
-    let mut focused_row = None;
-    let mut lit = lit.iter().peekable();
-    for segment in text.split_inclusive(char::is_whitespace) {
-        let start = offset;
-        offset += segment.len();
-        let word = segment.trim_end_matches(char::is_whitespace);
-        if word.is_empty() {
-            continue;
-        }
-        let length = word.width();
-        if used != 0 {
-            if used + 1 + length > width {
-                rows.push(Line::from(std::mem::take(&mut row)));
-                used = 0;
-            } else {
-                push_lyric_span(&mut row, " ", normal);
-                used += 1;
-            }
-        }
-        for (index, grapheme) in word.grapheme_indices(true) {
-            let cells = grapheme.width();
-            if used > 0 && used + cells > width {
-                rows.push(Line::from(std::mem::take(&mut row)));
-                used = 0;
-            }
-            let position = start + index;
-            let overlaps = |range: &Range<usize>| {
-                position < range.end && position + grapheme.len() > range.start
-            };
-            if focus.is_some_and(overlaps) {
-                focused_row.get_or_insert(rows.len());
-            }
-            while lit.peek().is_some_and(|range| range.end <= position) {
-                lit.next();
-            }
-            let style = if lit.peek().is_some_and(|range| overlaps(range)) {
-                highlight_style
-            } else {
-                normal
-            };
-            push_lyric_span(&mut row, grapheme, style);
-            used += cells;
-        }
-    }
-    rows.push(Line::from(row));
-    (rows, focused_row)
+#[cfg(test)]
+thread_local! {
+    static COVER_RESIZES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LYRIC_WRAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn push_lyric_span(row: &mut Vec<Span<'_>>, text: &str, style: Style) {
-    if let Some(previous) = row.last_mut().filter(|span| span.style == style) {
-        previous.content.to_mut().push_str(text);
-    } else {
-        row.push(Span::styled(text.to_owned(), style));
+#[cfg(test)]
+#[test]
+fn fallback_cover_reuses_pixels_across_redraws_and_palette_changes() {
+    use image::{Rgba, RgbaImage};
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let mut player = Player::default();
+    let set_image = |player: &mut Player, color| {
+        let image = RgbaImage::from_pixel(16, 16, Rgba(color));
+        player.stage_artwork(Some(image.into()), now);
+        player.settle_artwork(now + Duration::from_secs(1));
+    };
+    let mut renderer = Renderer::new(false);
+    let mut render = |player: &Player, width, height, palette: Palette| {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(frame, player, "Test", &mut renderer, now, None, palette);
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "▀")
+            .map(|cell| cell.fg)
+    };
+    COVER_RESIZES.with(|count| count.set(0));
+    set_image(&mut player, [0, 0, 0, 0]);
+    for palette in [Palette::Default, Palette::Femboy] {
+        assert_eq!(
+            render(&player, 100, 32, palette),
+            Some(palette.colors().surface)
+        );
     }
+    player.cycle_visualizer();
+    assert_eq!(render(&player, 100, 32, Palette::Default), None);
+    player.cycle_visualizer();
+    player.cycle_visualizer();
+    render(&player, 100, 32, Palette::Default);
+    assert_eq!(COVER_RESIZES.with(|count| count.get()), 1);
+    render(&player, 80, 24, Palette::Default);
+    assert_eq!(COVER_RESIZES.with(|count| count.get()), 2);
+    set_image(&mut player, [10, 20, 30, 255]);
+    assert_eq!(
+        render(&player, 80, 24, Palette::Default),
+        Some(Color::Rgb(10, 20, 30))
+    );
+    assert_eq!(COVER_RESIZES.with(|count| count.get()), 3);
+}
+
+#[cfg(test)]
+#[test]
+fn lyrics_reuse_line_breaks_until_width_mode_or_content_changes() {
+    use crate::{lyrics::Lyrics, state::Track};
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let now = Instant::now();
+    let mut player = Player::default();
+    player.set_track(
+        Some(Track {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            ..Track::default()
+        }),
+        now,
+    );
+    let request = player.lyrics_request(now + Duration::from_secs(2)).unwrap();
+    player.set_lyrics(
+        &request,
+        Lyrics::from_text(Some("plain lyric"), Some("[00:01.00]timed lyric")),
+        now,
+    );
+    let mut renderer = Renderer::new(false);
+    let mut render = |player: &Player, width, palette| {
+        let mut terminal = Terminal::new(TestBackend::new(width, 26)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(frame, player, "Test", &mut renderer, now, None, palette);
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    };
+    LYRIC_WRAPS.with(|count| count.set(0));
+    assert!(render(&player, 100, Palette::Default).contains("plain lyric"));
+    player.scroll_lyrics(1, now);
+    render(&player, 100, Palette::Femboy);
+    assert_eq!(LYRIC_WRAPS.with(|count| count.get()), 1);
+    player.progress(1, 60, now, UNIX_EPOCH + Duration::from_secs(100));
+    assert!(render(&player, 100, Palette::Default).contains("timed lyric"));
+    assert_eq!(LYRIC_WRAPS.with(|count| count.get()), 2);
+    render(&player, 90, Palette::Default);
+    assert_eq!(LYRIC_WRAPS.with(|count| count.get()), 3);
+    player.set_lyrics(
+        &request,
+        Lyrics::from_text(None, Some("[00:01.00]new lyric")),
+        now,
+    );
+    assert!(render(&player, 90, Palette::Default).contains("new lyric"));
+    assert_eq!(LYRIC_WRAPS.with(|count| count.get()), 4);
 }
 
 #[cfg(test)]
@@ -1022,7 +1133,17 @@ fn wide_layout_gives_album_art_room_to_grow() {
         let mut terminal = Terminal::new(TestBackend::new(columns, rows)).unwrap();
         let mut screen = Screen::default();
         terminal
-            .draw(|frame| screen = draw(frame, &player, "Test", true, now, None, Palette::Default))
+            .draw(|frame| {
+                screen = draw(
+                    frame,
+                    &player,
+                    "Test",
+                    &mut Renderer::new(true),
+                    now,
+                    None,
+                    Palette::Default,
+                )
+            })
             .unwrap();
         let cover = screen.cover.unwrap();
         assert!(
@@ -1033,7 +1154,15 @@ fn wide_layout_gives_album_art_room_to_grow() {
 
         terminal
             .draw(|frame| {
-                draw(frame, &player, "Test", false, now, None, Palette::Default);
+                draw(
+                    frame,
+                    &player,
+                    "Test",
+                    &mut Renderer::new(false),
+                    now,
+                    None,
+                    Palette::Default,
+                );
             })
             .unwrap();
         let painted = terminal
@@ -1058,15 +1187,14 @@ fn wrapped_lyrics_keep_word_highlighting_across_rows() {
     let highlight = Style::new().fg(colors.accent).bold();
     let lit = "前".len().."前你🙂".len();
     let focus = "前你".len().."前你🙂".len();
-    let (rows, focused_row) = wrap_lyric(
-        "前你🙂後",
-        4,
-        normal,
-        Some(&focus),
-        std::slice::from_ref(&lit),
-        highlight,
-    );
-    assert_eq!(focused_row, Some(1));
+    let lines = ["前你🙂後".into()];
+    let layout = LyricLayout::new(LyricLines::Plain(&lines), 4, None);
+    assert_eq!(layout.focused_row(0, Some(&focus)), 1);
+    let rows: Vec<_> = layout
+        .rows
+        .iter()
+        .map(|row| row.styled(&lines[0], normal, std::slice::from_ref(&lit), highlight))
+        .collect();
     assert_eq!(
         rows,
         [
@@ -1097,10 +1225,11 @@ fn palette_selection_previews_the_player_colors() {
     let now = Instant::now();
     let player = Player::default();
     let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
+    let mut renderer = Renderer::new(false);
     let mut player_colors = |palette, dialog: Option<&Dialog>| {
         terminal
             .draw(|frame| {
-                draw(frame, &player, "Home", false, now, dialog, palette);
+                draw(frame, &player, "Home", &mut renderer, now, dialog, palette);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -1146,10 +1275,21 @@ fn settings_dialog_owns_input_and_uses_a_fullscreen_compact_layout() {
 
     for (width, height) in [(100, 32), (38, 15)] {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut renderer = Renderer::new(true);
         let mut base = Screen::default();
         let mut overlay = Screen::default();
         terminal
-            .draw(|frame| base = draw(frame, &player, "Home", true, now, None, Palette::Default))
+            .draw(|frame| {
+                base = draw(
+                    frame,
+                    &player,
+                    "Home",
+                    &mut renderer,
+                    now,
+                    None,
+                    Palette::Default,
+                )
+            })
             .unwrap();
         assert_eq!(
             base.click(base.settings.x, base.settings.y),
@@ -1165,7 +1305,7 @@ fn settings_dialog_owns_input_and_uses_a_fullscreen_compact_layout() {
                     frame,
                     &player,
                     "Home",
-                    true,
+                    &mut renderer,
                     now,
                     Some(&dialog),
                     store.saved.palette,

@@ -44,7 +44,9 @@ pub enum Lyrics {
     },
     Instrumental,
     Missing,
-    Failed,
+    Failed {
+        retryable: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -134,6 +136,20 @@ impl SyncedLine {
 }
 
 impl Lyrics {
+    fn lookup_failure(error: anyhow::Error) -> Self {
+        let retryable = error.is::<std::io::Error>()
+            || error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+                error.status().is_none_or(|status| {
+                    status.is_server_error()
+                        || matches!(
+                            status,
+                            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                        )
+                })
+            });
+        Self::Failed { retryable }
+    }
+
     fn has_word_timing(&self) -> bool {
         matches!(self, Self::Found { synced, .. } if synced.iter().any(SyncedLine::has_word_timing))
     }
@@ -486,8 +502,8 @@ impl Worker {
                         continue;
                     }
 
-                    let (mut lyrics, duration) =
-                        lookup(&client, base, &request.key).unwrap_or((Lyrics::Failed, None));
+                    let (mut lyrics, duration) = lookup(&client, base, &request.key)
+                        .unwrap_or_else(|error| (Lyrics::lookup_failure(error), None));
                     if !active() {
                         continue;
                     }
@@ -506,7 +522,7 @@ impl Worker {
                             break;
                         }
                     }
-                    if active() && !matches!(lyrics, Lyrics::Failed) {
+                    if active() && !matches!(lyrics, Lyrics::Failed { .. }) {
                         cache.insert(request.key, lyrics);
                     }
                 }
@@ -587,6 +603,7 @@ lines:
         player.progress(10, 60, now, UNIX_EPOCH + Duration::from_secs(100));
         let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
 
+        let mut renderer = crate::ui::Renderer::new(false);
         for (offset_ms, final_word_lit, next_word_lit) in [
             (294, false, false),
             (300, true, false),
@@ -597,7 +614,15 @@ lines:
             let at = now + Duration::from_millis(offset_ms);
             terminal
                 .draw(|frame| {
-                    crate::ui::draw(frame, &player, "Test", false, at, None, Palette::Default);
+                    crate::ui::draw(
+                        frame,
+                        &player,
+                        "Test",
+                        &mut renderer,
+                        at,
+                        None,
+                        Palette::Default,
+                    );
                 })
                 .unwrap();
             assert_eq!(
@@ -635,11 +660,13 @@ lines:
         let mut player = Player::default();
         let now = Instant::now();
         player.lyrics = Some(record.into());
-        assert_eq!(player.lyric_view(now).lines, ["Cold rain falls"]);
+        let lines = player.lyric_view(now).lines;
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines.text(0), "Cold rain falls");
         player.progress(10, 60, now, UNIX_EPOCH + Duration::from_secs(100));
         let assert_highlight = |player: &Player, offset_ms, expected| {
             let view = player.lyric_view(now + Duration::from_millis(offset_ms));
-            let text = view.active.map(|line| view.lines[line]);
+            let text = view.active.map(|line| view.lines.text(line));
             assert_eq!(
                 text.zip(view.highlight).map(|(line, range)| &line[range]),
                 expected,
@@ -656,7 +683,7 @@ lines:
                     frame,
                     &player,
                     "Test",
-                    false,
+                    &mut crate::ui::Renderer::new(false),
                     now + Duration::from_millis(475),
                     None,
                     Palette::Default,
@@ -708,7 +735,8 @@ lines:
             player.lyrics = Some(record.into());
             player.progress(12, 60, now, UNIX_EPOCH + Duration::from_secs(100));
             let view = player.lyric_view(now);
-            assert_eq!(view.lines, ["Synced line"]);
+            assert_eq!(view.lines.len(), 1);
+            assert_eq!(view.lines.text(0), "Synced line");
             assert_eq!(view.highlight, Some(0..11));
         }
     }
@@ -857,6 +885,67 @@ lines:
             payload.len()
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_temporary_lookup_failure_retries_the_current_song_and_a_404_stops_retries() {
+        let (client, listener) = mock_client();
+        let worker = Worker::start(client, "http://mock.lrclib").unwrap();
+        let mut player = Player::default();
+        let now = Instant::now();
+        player.set_track(
+            Some(Track {
+                title: "One".into(),
+                artist: "Artist".into(),
+                ..Track::default()
+            }),
+            now,
+        );
+        let mut at = now + Duration::from_secs(2);
+        let unavailable = "503 Service Unavailable";
+        for (status, retry_delay) in [
+            ("429 Too Many Requests", Some(2)),
+            (unavailable, Some(4)),
+            (unavailable, Some(8)),
+            (unavailable, Some(16)),
+            (unavailable, Some(32)),
+            (unavailable, Some(60)),
+            (unavailable, Some(60)),
+            ("404 Not Found", None),
+        ] {
+            let request = player
+                .lyrics_request(at)
+                .expect("lookup should be available");
+            worker.request(request);
+            let (stream, _) = listener.accept().unwrap();
+            let mut incoming = read_request(stream, "/api/get?track_name=One&artist_name=Artist");
+            write!(
+                incoming.get_mut(),
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            drop(incoming);
+            let (request, result) = worker.results.recv_timeout(Duration::from_secs(3)).unwrap();
+            player.set_lyrics(&request, result, at);
+            assert!(
+                player.lyrics_request(at).is_none(),
+                "requests should have a cooldown"
+            );
+            if let Some(delay) = retry_delay {
+                at += Duration::from_secs(delay);
+                assert!(
+                    player
+                        .lyrics_request(at - Duration::from_millis(1))
+                        .is_none()
+                );
+            }
+        }
+        assert!(matches!(player.lyrics, Some(Lyrics::Missing)));
+        assert!(
+            player
+                .lyrics_request(at + Duration::from_secs(600))
+                .is_none()
+        );
     }
 
     #[test]

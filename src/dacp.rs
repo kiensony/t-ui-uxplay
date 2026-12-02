@@ -1,18 +1,15 @@
+use std::{
+    collections::VecDeque,
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{IpAddr, SocketAddr, SocketAddrV6, TcpStream},
+    sync::{Arc, Condvar, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
 #[cfg(not(any(target_os = "macos", windows)))]
 use std::{
     ffi::CString,
     process::{Command as Process, Stdio},
-};
-use std::{
-    io::{self, BufRead, BufReader, Read, Write},
-    net::{IpAddr, SocketAddr, SocketAddrV6, TcpStream},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
-    },
-    thread,
-    time::{Duration, Instant},
 };
 
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
@@ -22,7 +19,7 @@ const SERVICE_PREFIX: &str = "iTunes_Ctrl_";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
-    id: String,
+    pub(super) id: String,
     token: String,
 }
 
@@ -85,11 +82,14 @@ fn discover(credentials: &Credentials) -> Option<SocketAddr> {
 }
 
 fn is_sender(instance: &str, id: &str) -> bool {
-    instance.strip_prefix(SERVICE_PREFIX).is_some_and(|suffix| {
-        suffix
-            .trim_start_matches('0')
-            .eq_ignore_ascii_case(id.trim_start_matches('0'))
-    })
+    instance
+        .strip_prefix(SERVICE_PREFIX)
+        .is_some_and(|suffix| same_sender_id(suffix, id))
+}
+
+pub(super) fn same_sender_id(left: &str, right: &str) -> bool {
+    left.trim_start_matches('0')
+        .eq_ignore_ascii_case(right.trim_start_matches('0'))
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -212,88 +212,171 @@ fn request(
     }
 }
 
-enum Message {
-    Session(u64, Option<Credentials>),
-    Control(u64, Command),
+const MAX_PENDING_COMMANDS: usize = 16;
+
+struct State {
+    revision: u64,
+    credentials: Option<Credentials>,
+    endpoint: Option<SocketAddr>,
+    availability: Option<(u64, bool)>,
+    commands: VecDeque<Command>,
+    next_discovery: Instant,
+    discovery_generation: u64,
+    stopped: bool,
+}
+
+impl State {
+    fn set_endpoint(&mut self, endpoint: Option<SocketAddr>) {
+        self.endpoint = endpoint;
+        self.availability = Some((self.revision, endpoint.is_some()));
+    }
+}
+
+struct Shared {
+    state: Mutex<State>,
+    discovery_ready: Condvar,
+    command_ready: Condvar,
+}
+
+impl Shared {
+    fn discover_loop(
+        &self,
+        interval: Duration,
+        resolve: impl Fn(&Credentials) -> Option<SocketAddr>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        while !state.stopped {
+            let Some(credentials) = state.credentials.as_ref() else {
+                state = self.discovery_ready.wait(state).unwrap();
+                continue;
+            };
+            let delay = state
+                .next_discovery
+                .saturating_duration_since(Instant::now());
+            if !delay.is_zero() {
+                state = self.discovery_ready.wait_timeout(state, delay).unwrap().0;
+                continue;
+            }
+            let credentials = credentials.clone();
+            let generation = state.discovery_generation;
+            drop(state);
+            let endpoint = resolve(&credentials);
+            state = self.state.lock().unwrap();
+            if state.discovery_generation == generation && !state.stopped {
+                state.set_endpoint(endpoint);
+                state.next_discovery = Instant::now() + interval;
+            }
+        }
+    }
+
+    fn command_loop(&self, send: impl Fn(SocketAddr, &Credentials, Command) -> io::Result<()>) {
+        let mut state = self.state.lock().unwrap();
+        while !state.stopped {
+            let Some(command) = state.commands.pop_front() else {
+                state = self.command_ready.wait(state).unwrap();
+                continue;
+            };
+            let (Some(address), Some(credentials)) = (state.endpoint, state.credentials.clone())
+            else {
+                continue;
+            };
+            let revision = state.revision;
+            drop(state);
+            let result = send(address, &credentials, command);
+            state = self.state.lock().unwrap();
+            if result.is_err() && state.revision == revision && state.endpoint == Some(address) {
+                state.set_endpoint(None);
+                state.commands.clear();
+                // Discard any discovery that started before this endpoint failed.
+                state.discovery_generation += 1;
+                state.next_discovery = Instant::now();
+                self.discovery_ready.notify_one();
+            }
+        }
+    }
 }
 
 pub struct Worker {
-    send: Sender<Message>,
-    revision: Arc<AtomicU64>,
-    pub availability: Receiver<(u64, bool)>,
+    shared: Arc<Shared>,
 }
 
 impl Worker {
     pub fn spawn() -> io::Result<Self> {
-        let (send, inbox) = mpsc::channel();
-        let (report, availability) = mpsc::channel();
-        let revision = Arc::new(AtomicU64::new(0));
-        let current = revision.clone();
-        thread::Builder::new().name("dacp".into()).spawn(move || {
-            let mut session = 0;
-            let mut credentials: Option<Credentials> = None;
-            let mut endpoint = None;
-            let mut next_discovery = Instant::now();
+        Self::spawn_with(DISCOVERY_INTERVAL, discover, control)
+    }
 
-            loop {
-                let message = if credentials.is_some() {
-                    inbox.recv_timeout(next_discovery.saturating_duration_since(Instant::now()))
-                } else {
-                    inbox.recv().map_err(|_| RecvTimeoutError::Disconnected)
-                };
-                match message {
-                    Err(RecvTimeoutError::Disconnected) => break,
-                    Err(RecvTimeoutError::Timeout) => {
-                        endpoint = credentials.as_ref().and_then(discover);
-                        next_discovery = Instant::now() + DISCOVERY_INTERVAL;
-                        let _ = report.send((session, endpoint.is_some()));
-                    }
-                    Ok(Message::Session(revision, new_credentials)) => {
-                        session = revision;
-                        if credentials == new_credentials {
-                            let _ = report.send((session, endpoint.is_some()));
-                        } else {
-                            credentials = new_credentials;
-                            endpoint = None;
-                            next_discovery = Instant::now();
-                        }
-                    }
-                    Ok(Message::Control(revision, command))
-                        if revision == session && revision == current.load(Ordering::Relaxed) =>
-                    {
-                        if let (Some(address), Some(credentials)) = (endpoint, credentials.as_ref())
-                            && control(address, credentials, command).is_err()
-                        {
-                            endpoint = None;
-                            next_discovery = Instant::now();
-                            let _ = report.send((session, false));
-                        }
-                    }
-                    Ok(Message::Control(..)) => {}
-                }
-            }
-        })?;
-        Ok(Self {
-            send,
-            revision,
-            availability,
-        })
+    fn spawn_with(
+        interval: Duration,
+        resolve: impl Fn(&Credentials) -> Option<SocketAddr> + Send + 'static,
+        send: impl Fn(SocketAddr, &Credentials, Command) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                revision: 0,
+                credentials: None,
+                endpoint: None,
+                availability: None,
+                commands: VecDeque::new(),
+                next_discovery: Instant::now(),
+                discovery_generation: 0,
+                stopped: false,
+            }),
+            discovery_ready: Condvar::new(),
+            command_ready: Condvar::new(),
+        });
+        // Construct the owner first so a partial spawn failure also signals shutdown.
+        let worker = Self { shared };
+        let discovery = worker.shared.clone();
+        thread::Builder::new()
+            .name("dacp-discovery".into())
+            .spawn(move || discovery.discover_loop(interval, resolve))?;
+        let commands = worker.shared.clone();
+        thread::Builder::new()
+            .name("dacp-control".into())
+            .spawn(move || commands.command_loop(send))?;
+        Ok(worker)
     }
 
     pub fn session(&self, revision: u64, credentials: Option<Credentials>) {
-        self.revision.store(revision, Ordering::Relaxed);
-        let _ = self.send.send(Message::Session(revision, credentials));
+        let mut state = self.shared.state.lock().unwrap();
+        state.revision = revision;
+        state.commands.clear();
+        let endpoint = state.endpoint.filter(|_| state.credentials == credentials);
+        state.set_endpoint(endpoint);
+        state.credentials = credentials;
+        state.discovery_generation += 1;
+        state.next_discovery = Instant::now();
+        self.shared.discovery_ready.notify_one();
     }
 
     pub fn control(&self, revision: u64, command: Command) {
-        let _ = self.send.send(Message::Control(revision, command));
+        let mut state = self.shared.state.lock().unwrap();
+        if state.revision == revision
+            && state.endpoint.is_some()
+            && state.commands.len() < MAX_PENDING_COMMANDS
+        {
+            state.commands.push_back(command);
+            self.shared.command_ready.notify_one();
+        }
+    }
+
+    pub fn take_availability(&self) -> Option<(u64, bool)> {
+        self.shared.state.lock().unwrap().availability.take()
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.shared.state.lock().unwrap().stopped = true;
+        self.shared.command_ready.notify_one();
+        self.shared.discovery_ready.notify_one();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::{net::TcpListener, sync::mpsc};
 
     #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
@@ -351,6 +434,141 @@ mod tests {
         let credentials = Credentials::parse(b"ABC\n1234\n").unwrap();
         request(client, "127.0.0.1:9000", &credentials, Command::Previous).unwrap();
         service.join().unwrap();
+    }
+
+    #[test]
+    fn next_uses_cached_endpoint_during_periodic_discovery() {
+        let address: SocketAddr = "127.0.0.1:3689".parse().unwrap();
+        let (started, resolving) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (sent, received) = mpsc::channel();
+        let worker = Worker::spawn_with(
+            Duration::from_millis(5),
+            move |_| {
+                started.send(()).ok()?;
+                gate.recv_timeout(Duration::from_secs(3)).ok()?;
+                Some(address)
+            },
+            move |endpoint, _, command| {
+                sent.send((endpoint, command)).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        worker.session(1, Credentials::parse(b"ABC\n1234\n"));
+        resolving.recv_timeout(Duration::from_secs(1)).unwrap();
+        release.send(()).unwrap();
+        resolving.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.control(1, Command::Next);
+        let result = received.recv_timeout(Duration::from_secs(1));
+        release.send(()).unwrap();
+        assert_eq!(result, Ok((address, Command::Next)));
+    }
+
+    #[test]
+    fn failed_commands_and_sender_changes_invalidate_in_flight_discovery() {
+        let timeout = Duration::from_secs(1);
+        let (started, resolving) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (sent, received) = mpsc::channel();
+        let worker = Worker::spawn_with(
+            Duration::from_millis(5),
+            move |credentials| {
+                started.send(credentials.id.clone()).ok()?;
+                gate.recv_timeout(Duration::from_secs(3)).ok()
+            },
+            move |endpoint, _, command| {
+                sent.send((endpoint, command)).unwrap();
+                Err(io::Error::other("endpoint unavailable"))
+            },
+        )
+        .unwrap();
+        let first = "127.0.0.1:3689".parse().unwrap();
+        let second = "127.0.0.1:3690".parse().unwrap();
+        worker.session(1, Credentials::parse(b"A\n1234\n"));
+        assert_eq!(resolving.recv_timeout(timeout).unwrap(), "A");
+        release.send(first).unwrap();
+        assert_eq!(resolving.recv_timeout(timeout).unwrap(), "A");
+        assert_eq!(worker.take_availability(), Some((1, true)));
+        worker.control(1, Command::Next);
+        assert_eq!(
+            received.recv_timeout(timeout).unwrap(),
+            (first, Command::Next)
+        );
+        let deadline = Instant::now() + timeout;
+        while worker.take_availability() != Some((1, false)) {
+            assert!(
+                Instant::now() < deadline,
+                "command failure was not reported"
+            );
+            thread::yield_now();
+        }
+        release.send(first).unwrap();
+        assert_eq!(resolving.recv_timeout(timeout).unwrap(), "A");
+        assert_eq!(worker.take_availability(), None);
+
+        worker.session(2, Credentials::parse(b"B\n5678\n"));
+        release.send(first).unwrap();
+        assert_eq!(resolving.recv_timeout(timeout).unwrap(), "B");
+        assert_eq!(worker.take_availability(), Some((2, false)));
+        release.send(second).unwrap();
+        assert_eq!(resolving.recv_timeout(timeout).unwrap(), "B");
+        worker.control(1, Command::Previous);
+        worker.control(2, Command::Pause);
+        assert_eq!(
+            received.recv_timeout(timeout).unwrap(),
+            (second, Command::Pause)
+        );
+        drop(release);
+    }
+
+    #[test]
+    fn shutdown_returns_during_network_io_and_discards_queued_commands() {
+        let timeout = Duration::from_secs(1);
+        let (started, resolving) = mpsc::channel();
+        let (release_lookup, lookup_gate) = mpsc::channel();
+        let (sent, received) = mpsc::channel();
+        let (release_command, command_gate) = mpsc::channel::<()>();
+        let worker = Worker::spawn_with(
+            Duration::from_millis(5),
+            move |_| {
+                started.send(()).ok()?;
+                lookup_gate.recv().ok()
+            },
+            move |_, _, command| {
+                sent.send(command).unwrap();
+                let _ = command_gate.recv();
+                Ok(())
+            },
+        )
+        .unwrap();
+        worker.session(1, Credentials::parse(b"A\n1234\n"));
+        resolving.recv_timeout(timeout).unwrap();
+        release_lookup
+            .send("127.0.0.1:3689".parse().unwrap())
+            .unwrap();
+        resolving.recv_timeout(timeout).unwrap();
+        worker.control(1, Command::Play);
+        assert_eq!(received.recv_timeout(timeout).unwrap(), Command::Play);
+        worker.control(1, Command::Next);
+
+        let (finished, dropped) = mpsc::channel();
+        thread::spawn(move || {
+            drop(worker);
+            let _ = finished.send(());
+        });
+        let result = dropped.recv_timeout(timeout);
+        drop(release_lookup);
+        drop(release_command);
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            received.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(
+            resolving.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     fn read_line(reader: &mut impl BufRead) -> String {

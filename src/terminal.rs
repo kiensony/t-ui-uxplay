@@ -1,7 +1,7 @@
 use crate::{
     settings::{Dialog, Palette},
     state::Player,
-    ui::{self, Screen},
+    ui::{self, Renderer, Screen},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crossterm::{
@@ -21,6 +21,7 @@ use std::{
 pub struct PlayerTerminal {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     graphics: Graphics,
+    renderer: Renderer,
     _mode: TerminalMode,
 }
 
@@ -40,9 +41,11 @@ impl PlayerTerminal {
             return Err(error);
         }
         let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        let graphics = Graphics::detect();
         Ok(Self {
             terminal,
-            graphics: Graphics::detect(),
+            renderer: Renderer::new(graphics.enabled),
+            graphics,
             _mode: mode,
         })
     }
@@ -61,7 +64,7 @@ impl PlayerTerminal {
                 frame,
                 player,
                 name,
-                self.graphics.enabled,
+                &mut self.renderer,
                 now,
                 dialog,
                 palette,

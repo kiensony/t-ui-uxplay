@@ -1,5 +1,5 @@
 use crate::{
-    lyrics::{Key, Lyrics, Request},
+    lyrics::{Key, Lyrics, Request, SyncedLine},
     spectrum::Spectrum,
 };
 use image::DynamicImage;
@@ -11,6 +11,8 @@ use std::{
 
 const ARTWORK_SETTLE: Duration = Duration::from_millis(350);
 const LYRICS_DELAY: Duration = Duration::from_millis(1200);
+const LYRICS_RETRY_INITIAL: Duration = Duration::from_secs(2);
+const LYRICS_RETRY_MAX: Duration = Duration::from_secs(60);
 const RESUME_FOLLOWING: Duration = Duration::from_secs(8);
 const PROGRESS_STALL: Duration = Duration::from_secs(3);
 pub(crate) const SEEK_TOLERANCE: Duration = Duration::from_millis(1500);
@@ -24,6 +26,26 @@ pub struct Track {
 }
 
 impl Track {
+    fn fill_missing_from(&mut self, previous: &Self) -> bool {
+        let fields = [
+            (&mut self.title, &previous.title),
+            (&mut self.artist, &previous.artist),
+            (&mut self.album, &previous.album),
+        ];
+        if fields
+            .iter()
+            .any(|(new, old)| !new.is_empty() && !old.is_empty() && new.as_str() != old.as_str())
+        {
+            return false;
+        }
+        for (new, old) in fields {
+            if new.is_empty() {
+                new.clone_from(old);
+            }
+        }
+        true
+    }
+
     pub fn display_title(&self) -> &str {
         if self.title.is_empty() {
             "AirPlay audio"
@@ -111,12 +133,19 @@ pub struct Player {
     pub visualizer: Option<Visualizer>,
     pub spectrum: Option<Spectrum>,
     pub lyrics: Option<Lyrics>,
+    pub lyrics_revision: u64,
     pub lyric_offset_ms: i64,
     pending_artwork: Option<(DynamicImage, Instant)>,
     generation: u64,
     track_since: Option<Instant>,
-    lyrics_requested: Option<Request>,
+    lyrics_lookup: Option<LyricsLookup>,
     scroll: Option<(usize, Instant)>,
+}
+
+struct LyricsLookup {
+    request: Request,
+    retry_at: Option<Instant>,
+    retry_delay: Duration,
 }
 
 impl Player {
@@ -128,33 +157,22 @@ impl Player {
         };
     }
 
-    pub fn set_track(&mut self, track: Option<Track>, now: Instant) {
+    pub fn set_track(&mut self, mut track: Option<Track>, now: Instant) {
+        // UxPlay can export fields for the same song in separate updates.
+        let same_item = track.as_mut().is_some_and(|next| {
+            self.track
+                .as_ref()
+                .is_none_or(|previous| next.fill_missing_from(previous))
+        });
         if track == self.track {
             return;
         }
-        // Art and progress can arrive before complete track metadata.
-        let same_item = track.as_ref().is_some_and(|next| {
-            self.track.as_ref().is_none_or(|previous| {
-                previous.title.is_empty()
-                    && (previous.artist.is_empty() || previous.artist == next.artist)
-                    && (previous.album.is_empty() || previous.album == next.album)
-            })
-        });
-        let artwork = if track.is_some() {
-            let pending = self
-                .pending_artwork
-                .take()
-                .map(|(artwork, _)| Arc::new(artwork));
-            if pending.is_none() && same_item {
-                self.artwork.clone()
-            } else {
-                pending
-            }
-        } else {
-            self.pending_artwork = None;
-            None
-        };
-        self.replace_artwork(artwork);
+        let pending = self.pending_artwork.take();
+        if let (Some(_), Some((artwork, _))) = (&track, pending) {
+            self.replace_artwork(Some(Arc::new(artwork)));
+        } else if !same_item {
+            self.replace_artwork(None);
+        }
         if !same_item {
             self.timing = None;
         }
@@ -162,20 +180,19 @@ impl Player {
         self.generation += 1;
         self.track_since = self.track.as_ref().map(|_| now);
         self.lyrics = None;
-        self.lyrics_requested = None;
+        self.lyrics_lookup = None;
         self.scroll = None;
     }
 
-    pub fn stream_started(&mut self, now: Instant) {
+    pub fn clear_track(&mut self, now: Instant) {
         self.set_track(None, now);
         self.replace_artwork(None);
         self.timing = None;
         self.pending_artwork = None;
-        self.connected = true;
     }
 
     pub fn disconnect(&mut self, now: Instant) {
-        self.stream_started(now);
+        self.clear_track(now);
         self.connected = false;
         self.transport = false;
     }
@@ -256,6 +273,16 @@ impl Player {
             .timing
             .map(|timing| timing.duration)
             .filter(|seconds| (1..=3600).contains(seconds));
+        if let Some(lookup) = &mut self.lyrics_lookup
+            && lookup.request.key.duration == duration
+        {
+            // Track changes and online-lyrics toggles clear the lookup.
+            if lookup.retry_at.is_none_or(|at| now < at) {
+                return None;
+            }
+            lookup.retry_at = None;
+            return Some(lookup.request.clone());
+        }
         let request = Request {
             generation: self.generation,
             key: Key {
@@ -263,10 +290,11 @@ impl Player {
                 duration,
             },
         };
-        if self.lyrics_requested.as_ref() == Some(&request) {
-            return None;
-        }
-        self.lyrics_requested = Some(request.clone());
+        self.lyrics_lookup = Some(LyricsLookup {
+            request: request.clone(),
+            retry_at: None,
+            retry_delay: LYRICS_RETRY_INITIAL,
+        });
         Some(request)
     }
 
@@ -274,15 +302,25 @@ impl Player {
         if self.lyrics_disabled == enabled {
             self.lyrics_disabled = !enabled;
             self.generation += 1;
-            self.lyrics_requested = None;
+            self.lyrics_lookup = None;
             self.lyrics = None;
             self.scroll = None;
         }
     }
 
-    pub fn set_lyrics(&mut self, request: &Request, lyrics: Lyrics) {
-        if self.lyrics_requested.as_ref() == Some(request) {
+    pub fn set_lyrics(&mut self, request: &Request, lyrics: Lyrics, now: Instant) {
+        if let Some(lookup) = &mut self.lyrics_lookup
+            && lookup.request == *request
+        {
+            lookup.retry_at = if matches!(lyrics, Lyrics::Failed { retryable: true }) {
+                let retry_at = now + lookup.retry_delay;
+                lookup.retry_delay = (lookup.retry_delay * 2).min(LYRICS_RETRY_MAX);
+                Some(retry_at)
+            } else {
+                None
+            };
             self.lyrics = Some(lyrics);
+            self.lyrics_revision += 1;
             self.scroll = None;
         }
     }
@@ -318,9 +356,9 @@ impl Player {
                 (active, highlight, lit)
             });
             let lines = if timing.is_some() {
-                synced.iter().map(|line| line.text.as_str()).collect()
+                LyricLines::Synced(synced)
             } else {
-                plain.iter().map(String::as_str).collect()
+                LyricLines::Plain(plain)
             };
             let scroll = self
                 .scroll
@@ -333,20 +371,14 @@ impl Player {
                 lit,
                 scroll,
                 message: None,
-                sync_label: timing.map(|_| {
-                    if synced.iter().any(|line| line.has_word_timing()) {
-                        "Word sync"
-                    } else {
-                        "Line sync"
-                    }
-                }),
             };
         }
 
         let message = match &self.lyrics {
             Some(Lyrics::Instrumental) => "Instrumental track",
             Some(Lyrics::Missing) => "No lyrics found",
-            Some(Lyrics::Failed) => "Lyrics lookup failed",
+            Some(Lyrics::Failed { retryable: true }) => "Lyrics lookup failed · Retrying",
+            Some(Lyrics::Failed { retryable: false }) => "Lyrics lookup failed",
             Some(Lyrics::Found { .. }) => unreachable!(),
             None if self.lyrics_disabled => "Online lyrics disabled",
             None if self
@@ -386,11 +418,48 @@ pub fn format_time(seconds: u32) -> String {
 
 #[derive(Default)]
 pub struct LyricView<'a> {
-    pub lines: Vec<&'a str>,
+    pub lines: LyricLines<'a>,
     pub active: Option<usize>,
     pub highlight: Option<Range<usize>>,
     pub lit: Vec<Range<usize>>,
     pub scroll: Option<usize>,
     pub message: Option<&'static str>,
-    pub sync_label: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+pub enum LyricLines<'a> {
+    Plain(&'a [String]),
+    Synced(&'a [SyncedLine]),
+}
+
+impl Default for LyricLines<'_> {
+    fn default() -> Self {
+        Self::Plain(&[])
+    }
+}
+
+impl<'a> LyricLines<'a> {
+    pub fn sync_label(self) -> Option<&'static str> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Synced(lines) if lines.iter().any(SyncedLine::has_word_timing) => {
+                Some("Word sync")
+            }
+            Self::Synced(_) => Some("Line sync"),
+        }
+    }
+
+    pub fn len(self) -> usize {
+        match self {
+            Self::Plain(lines) => lines.len(),
+            Self::Synced(lines) => lines.len(),
+        }
+    }
+
+    pub fn text(self, index: usize) -> &'a str {
+        match self {
+            Self::Plain(lines) => &lines[index],
+            Self::Synced(lines) => &lines[index].text,
+        }
+    }
 }

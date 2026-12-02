@@ -17,6 +17,9 @@ use tokio::sync::watch;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod platform;
 
+#[cfg(any(windows, test))]
+mod recovery;
+
 const PLAYBACK_STALL: Duration = Duration::from_secs(3);
 const COMMAND_QUEUE_CAPACITY: usize = 16;
 
@@ -100,6 +103,7 @@ impl Snapshot {
 pub struct Client {
     updates: watch::Sender<Option<Snapshot>>,
     events: mpsc::Receiver<Event>,
+    diagnostic: watch::Receiver<Option<String>>,
 }
 
 impl Client {
@@ -116,21 +120,34 @@ impl Client {
     pub fn events(&self) -> impl Iterator<Item = Event> + '_ {
         self.events.try_iter().take(COMMAND_QUEUE_CAPACITY)
     }
+
+    pub fn diagnostic(&self) -> Option<String> {
+        self.diagnostic.borrow().clone()
+    }
 }
 
 struct Source {
     updates: watch::Receiver<Option<Snapshot>>,
     events: mpsc::SyncSender<Event>,
+    #[cfg(any(windows, test))]
+    diagnostic: watch::Sender<Option<String>>,
 }
 
 fn channel() -> (Client, Source) {
     let (updates, feed) = watch::channel(None);
     let (actions, events) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
+    let (_report, diagnostic) = watch::channel(None);
     (
-        Client { updates, events },
+        Client {
+            updates,
+            events,
+            diagnostic,
+        },
         Source {
             updates: feed,
             events: actions,
+            #[cfg(any(windows, test))]
+            diagnostic: _report,
         },
     )
 }

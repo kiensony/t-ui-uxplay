@@ -19,9 +19,20 @@ fn now_playing_cycles_through_cover_ribbons_and_spectrum() {
 
     let now = Instant::now();
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let mut renderer = ui::Renderer::new(true);
     let mut screen = ui::Screen::default();
     terminal
-        .draw(|frame| screen = ui::draw(frame, &player, "Test", true, now, None, Palette::Default))
+        .draw(|frame| {
+            screen = ui::draw(
+                frame,
+                &player,
+                "Test",
+                &mut renderer,
+                now,
+                None,
+                Palette::Default,
+            )
+        })
         .unwrap();
     assert!(screen.cover.is_some());
 
@@ -33,7 +44,9 @@ fn now_playing_cycles_through_cover_ribbons_and_spectrum() {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         player.cycle_visualizer();
         terminal
-            .draw(|frame| screen = ui::draw(frame, &player, "Test", true, now, None, palette))
+            .draw(|frame| {
+                screen = ui::draw(frame, &player, "Test", &mut renderer, now, None, palette)
+            })
             .unwrap();
         assert!(screen.cover.is_none());
         let ribbons = terminal.backend().buffer().content.clone();
@@ -44,13 +57,17 @@ fn now_playing_cycles_through_cover_ribbons_and_spectrum() {
         spectrum.phase += 0.8;
         player.spectrum = Some(spectrum);
         terminal
-            .draw(|frame| screen = ui::draw(frame, &player, "Test", true, now, None, palette))
+            .draw(|frame| {
+                screen = ui::draw(frame, &player, "Test", &mut renderer, now, None, palette)
+            })
             .unwrap();
         assert_ne!(terminal.backend().buffer().content, ribbons);
 
         player.cycle_visualizer();
         terminal
-            .draw(|frame| screen = ui::draw(frame, &player, "Test", true, now, None, palette))
+            .draw(|frame| {
+                screen = ui::draw(frame, &player, "Test", &mut renderer, now, None, palette)
+            })
             .unwrap();
         assert!(screen.cover.is_none());
         let cells = &terminal.backend().buffer().content;
@@ -63,7 +80,9 @@ fn now_playing_cycles_through_cover_ribbons_and_spectrum() {
 
         player.cycle_visualizer();
         terminal
-            .draw(|frame| screen = ui::draw(frame, &player, "Test", true, now, None, palette))
+            .draw(|frame| {
+                screen = ui::draw(frame, &player, "Test", &mut renderer, now, None, palette)
+            })
             .unwrap();
         assert_eq!(screen.cover.is_some(), width == 100);
         assert_eq!(player.visualizer, None);
@@ -78,7 +97,8 @@ fn reads_complete_stock_metadata_and_dacp_exports() {
     assert_eq!(track.title, "Blue in Green");
     assert_eq!(track.artist, "Miles Davis");
     assert_eq!(track.album, "Kind of Blue");
-    assert!(receiver::metadata(b"no data\n\0").unwrap().is_none());
+    assert!(receiver::metadata(b"no data\n\0").is_none());
+    assert_eq!(receiver::metadata(b"\0"), Some(None));
 
     assert!(dacp::Credentials::parse(b"A12BCD\n1234").is_none());
     assert!(dacp::Credentials::parse(b"A12BCD\n1234\n").is_some());
@@ -139,12 +159,41 @@ fn late_lyrics_cannot_replace_the_active_track() {
     let old = player.lyrics_request(now + Duration::from_secs(2)).unwrap();
     player.set_track(Some(track("Two")), now);
     let current = player.lyrics_request(now + Duration::from_secs(2)).unwrap();
-    player.set_lyrics(&current, lyrics::Lyrics::Instrumental);
-    player.set_lyrics(&old, lyrics::Lyrics::Missing);
+    player.set_lyrics(&current, lyrics::Lyrics::Instrumental, now);
+    player.set_lyrics(&old, lyrics::Lyrics::Missing, now);
     assert!(matches!(player.lyrics, Some(lyrics::Lyrics::Instrumental)));
     player.disconnect(now);
-    player.set_lyrics(&current, lyrics::Lyrics::Instrumental);
+    player.set_lyrics(&current, lyrics::Lyrics::Instrumental, now);
     assert!(player.lyrics.is_none());
+}
+
+#[test]
+fn album_updates_preserve_the_song_its_progress_and_its_cover() {
+    let now = Instant::now();
+    let mut player = state::Player::default();
+    let mut song = track("So What");
+    song.album.clear();
+    player.set_track(Some(song), now);
+    player.progress(12, 180, now, UNIX_EPOCH);
+    player.stage_artwork(Some(image::DynamicImage::new_rgb8(4, 4)), now);
+    player.settle_artwork(now + Duration::from_secs(1));
+    let revision = player.artwork_revision;
+
+    player.set_track(
+        Some(state::Track {
+            album: "Kind of Blue".into(),
+            ..Default::default()
+        }),
+        now,
+    );
+    assert_eq!(player.track, Some(track("So What")));
+    assert_eq!(player.timing.unwrap().position, 12);
+    assert!(player.artwork.is_some());
+    assert_eq!(player.artwork_revision, revision);
+
+    player.set_track(Some(track("All Blues")), now);
+    assert!(player.timing.is_none());
+    assert!(player.artwork.is_none());
 }
 
 #[test]
@@ -153,7 +202,7 @@ fn toggling_lyrics_clears_the_panel_and_invalidates_old_results_for_the_same_tra
     let mut player = state::Player::default();
     player.set_track(Some(track("Same track")), now);
     let before = player.lyrics_request(now + Duration::from_secs(2)).unwrap();
-    player.set_lyrics(&before, lyrics::Lyrics::Instrumental);
+    player.set_lyrics(&before, lyrics::Lyrics::Instrumental, now);
     player.set_online_lyrics(false);
     assert!(player.lyrics.is_none());
     assert!(
@@ -161,14 +210,14 @@ fn toggling_lyrics_clears_the_panel_and_invalidates_old_results_for_the_same_tra
             .lyrics_request(now + Duration::from_secs(3))
             .is_none()
     );
-    player.set_lyrics(&before, lyrics::Lyrics::Missing);
+    player.set_lyrics(&before, lyrics::Lyrics::Missing, now);
     assert!(player.lyrics.is_none());
 
     player.set_online_lyrics(true);
     let after = player.lyrics_request(now + Duration::from_secs(3)).unwrap();
-    player.set_lyrics(&before, lyrics::Lyrics::Missing);
+    player.set_lyrics(&before, lyrics::Lyrics::Missing, now);
     assert!(player.lyrics.is_none());
-    player.set_lyrics(&after, lyrics::Lyrics::Instrumental);
+    player.set_lyrics(&after, lyrics::Lyrics::Instrumental, now);
     assert!(matches!(player.lyrics, Some(lyrics::Lyrics::Instrumental)));
 }
 
@@ -186,6 +235,7 @@ fn progress_stalls_and_backward_seeks_select_the_correct_line() {
             None,
             Some("[00:02.05]First\n[00:10.00]Second\n[00:13.5]Third"),
         ),
+        now,
     );
     assert_eq!(player.lyric_view(now).active, Some(1));
     assert_eq!(
@@ -258,7 +308,7 @@ fn unavailable_transport_cannot_be_clicked_in_compact_layout() {
                 frame,
                 &player,
                 "Home",
-                false,
+                &mut ui::Renderer::new(false),
                 Instant::now(),
                 None,
                 Palette::Default,
@@ -299,7 +349,17 @@ fn transport_sits_directly_below_native_artwork() {
     let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
     let mut screen = ui::Screen::default();
     terminal
-        .draw(|frame| screen = ui::draw(frame, &player, "Home", true, now, None, Palette::Default))
+        .draw(|frame| {
+            screen = ui::draw(
+                frame,
+                &player,
+                "Home",
+                &mut ui::Renderer::new(true),
+                now,
+                None,
+                Palette::Default,
+            )
+        })
         .unwrap();
     let cover = screen.cover.unwrap();
     assert_eq!(screen.buttons[0].y, cover.bottom());
@@ -316,7 +376,17 @@ fn transport_sits_directly_below_native_artwork() {
     assert!(screen.buttons[3].y > screen.buttons[2].y);
 
     terminal
-        .draw(|frame| screen = ui::draw(frame, &player, "Home", false, now, None, Palette::Default))
+        .draw(|frame| {
+            screen = ui::draw(
+                frame,
+                &player,
+                "Home",
+                &mut ui::Renderer::new(false),
+                now,
+                None,
+                Palette::Default,
+            )
+        })
         .unwrap();
     assert!(screen.cover.is_none());
     assert_eq!(screen.buttons[0].y, cover.bottom());

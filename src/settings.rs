@@ -292,6 +292,7 @@ pub struct Dialog {
     pub focus: Field,
     pub mode: Mode,
     pub error: Option<String>,
+    pub media_error: Option<String>,
     pub text_selected: bool,
     overrides: Overrides,
 }
@@ -303,6 +304,7 @@ impl Dialog {
             focus: Field::Name,
             mode: Mode::Edit,
             error: store.error.clone(),
+            media_error: None,
             text_selected: true,
             overrides: store.overrides.clone(),
         };

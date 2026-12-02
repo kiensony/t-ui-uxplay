@@ -29,6 +29,7 @@ struct Startup {
 }
 
 enum Goal {
+    Listen,
     Save(Settings),
     Restore(Option<String>),
 }
@@ -53,7 +54,7 @@ impl App {
             dacp: dacp::Worker::spawn()?,
             lyrics,
         };
-        app.start(app.settings.name().to_owned(), None, now);
+        app.start(app.settings.name().to_owned(), Goal::Listen, now);
         Ok(app)
     }
 
@@ -70,7 +71,7 @@ impl App {
                 worker.request(request);
             }
             for (request, result) in worker.results.try_iter() {
-                player.set_lyrics(&request, result);
+                player.set_lyrics(&request, result, now);
             }
         }
     }
@@ -139,27 +140,27 @@ impl App {
                 }
             } else {
                 let name = name.to_owned();
-                self.start(name, Some(Goal::Save(draft)), now);
+                self.start(name, Goal::Save(draft), now);
             }
         } else if let Err(error) = self.commit(draft) {
             self.edit_error(format!("{error:#}"));
         }
     }
 
-    fn start(&mut self, name: String, goal: Option<Goal>, now: Instant) {
+    fn start(&mut self, name: String, goal: Goal, now: Instant) {
         self.reset_receiver(now);
         if let Some(dialog) = &mut self.dialog {
             match &goal {
-                None => {}
-                Some(Goal::Save(_)) => dialog.mode = Mode::Starting,
-                Some(Goal::Restore(_)) => dialog.mode = Mode::Restoring,
+                Goal::Listen => {}
+                Goal::Save(_) => dialog.mode = Mode::Starting,
+                Goal::Restore(_) => dialog.mode = Mode::Restoring,
             }
         }
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         match Receiver::spawn(self.executable.as_deref(), &name) {
             Ok(receiver) => {
                 self.receiver = Some(receiver);
-                self.startup = goal.map(|goal| Startup { goal, deadline });
+                self.startup = Some(Startup { goal, deadline });
             }
             Err(error) => self.failed(goal, format!("{error:#}"), now),
         }
@@ -182,7 +183,10 @@ impl App {
         let advertised = match self.session.poll_receiver(receiver, &self.dacp, now) {
             Ok(advertised) => advertised,
             Err(error) => {
-                let goal = self.startup.take().map(|pending| pending.goal);
+                let goal = self
+                    .startup
+                    .take()
+                    .map_or(Goal::Listen, |pending| pending.goal);
                 self.failed(goal, format!("{error:#}"), now);
                 return;
             }
@@ -191,24 +195,30 @@ impl App {
             self.session.player.reconnect = false;
         }
         let Some(pending) = &self.startup else { return };
-        let ready = advertised.is_some_and(|at| at <= pending.deadline);
+        // A working first-launch stream also confirms readiness on receivers with buffered logs.
+        // A rename still needs confirmation that the new name was advertised.
+        let active_stream = matches!(pending.goal, Goal::Listen)
+            && (self.session.playback.is_some() || self.session.last_audio.is_some());
+        let ready = advertised.is_some_and(|at| at <= pending.deadline) || active_stream;
         if !ready && now < pending.deadline && advertised.is_none() {
             return;
         }
         let goal = self.startup.take().unwrap().goal;
         if ready {
+            self.session.player.ready = true;
             self.started(goal, now);
         } else {
             let mut error = "UxPlay did not advertise AirPlay within 10 seconds".to_owned();
             if let Some(detail) = &self.session.diagnostic {
                 error.push_str(&format!(". {detail}"));
             }
-            self.failed(Some(goal), error, now);
+            self.failed(goal, error, now);
         }
     }
 
     fn started(&mut self, goal: Goal, now: Instant) {
         match goal {
+            Goal::Listen => {}
             Goal::Save(draft) => match self.commit(draft) {
                 Ok(()) => self.session.player.reconnect = !self.session.player.connected,
                 Err(error) => self.restore(Some(format!("{error:#}")), now),
@@ -224,13 +234,13 @@ impl App {
         }
     }
 
-    fn failed(&mut self, goal: Option<Goal>, error: String, now: Instant) {
+    fn failed(&mut self, goal: Goal, error: String, now: Instant) {
         let error = match goal {
-            Some(Goal::Save(_)) => {
+            Goal::Save(_) => {
                 self.restore(Some(error), now);
                 return;
             }
-            Some(Goal::Restore(Some(save_error))) => {
+            Goal::Restore(Some(save_error)) => {
                 format!("{save_error}\nCould not restore the previous receiver. {error}")
             }
             _ => error,
@@ -245,11 +255,7 @@ impl App {
         if let Some(dialog) = &mut self.dialog {
             dialog.error.clone_from(&error);
         }
-        self.start(
-            self.settings.name().to_owned(),
-            Some(Goal::Restore(error)),
-            now,
-        );
+        self.start(self.settings.name().to_owned(), Goal::Restore(error), now);
     }
 
     fn edit_error(&mut self, error: String) {
@@ -305,6 +311,15 @@ mod tests {
         }
 
         fn with_sender(connected: bool, stream_stopped: bool) -> Self {
+            let mut fixture = Self::launch("Old", connected, stream_stopped);
+            fixture.poll_until(|app| {
+                app.session.player.ready
+                    && app.session.player.connected == (connected && !stream_stopped)
+            });
+            fixture
+        }
+
+        fn launch(name: &str, connected: bool, stream_stopped: bool) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("settings.json");
             let binary = directory.path().join("mock-uxplay");
@@ -318,6 +333,7 @@ case "$2" in
         ;;
     Fail) printf 'dnssd_register_airplay failed\n'; exit 1 ;;
     Timeout) exec sleep 60 ;;
+    Playing) printf 'ct=2 spf=352 usingScreen=0 isMedia=0 audioFormat=0x1\n'; exec sleep 60 ;;
     Old) if [ -f old-fails ]; then exit 1; fi ;;
 esac
 printf 'register_dnssd: advertised AirPlay service with "Features" code = 0x527FFEE6\n'
@@ -332,7 +348,7 @@ exec sleep 60
             let mut store = Store::open(Ok(path.clone()), Overrides::default());
             store
                 .save(Settings {
-                    name: "Old".into(),
+                    name: name.into(),
                     online_lyrics: false,
                     ..Settings::default()
                 })
@@ -344,16 +360,11 @@ exec sleep 60
                 fs::write(directory.path().join("stream-stopped"), "").unwrap();
             }
             let app = App::new(store, Some(binary), Instant::now()).unwrap();
-            let mut fixture = Self {
+            Self {
                 directory,
                 path,
                 app,
-            };
-            fixture.poll_until(|app| {
-                app.session.player.ready
-                    && app.session.player.connected == (connected && !stream_stopped)
-            });
-            fixture
+            }
         }
 
         fn poll_until(&mut self, done: impl Fn(&App) -> bool) {
@@ -383,6 +394,39 @@ exec sleep 60
                 .name()
                 .to_owned()
         }
+    }
+
+    #[test]
+    fn first_launch_keeps_a_working_stream_when_the_advertisement_log_is_missing() {
+        let mut fixture = Fixture::launch("Playing", false, false);
+        fixture.poll_until(|app| app.session.playback.is_some());
+        fixture.app.poll(Instant::now() + STARTUP_TIMEOUT);
+        assert!(fixture.app.session.player.connected);
+        assert!(fixture.app.session.player.ready);
+    }
+
+    #[test]
+    fn first_launch_times_out_and_can_retry_the_same_receiver() {
+        let mut fixture = Fixture::launch("音楽 Lounge", false, false);
+        fixture.app.poll(Instant::now() + STARTUP_TIMEOUT);
+        assert!(fixture.app.session.player.receiver_unavailable);
+        fixture.app.open_settings();
+        assert!(
+            fixture
+                .app
+                .dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("advertise")
+        );
+
+        fs::write(fixture.directory.path().join("advertise"), "").unwrap();
+        fixture.input(Input::Activate(settings::Field::Save));
+        fixture.poll_until(|app| app.session.player.ready && app.dialog.is_none());
+        assert_eq!(fixture.saved_name(), "音楽 Lounge");
     }
 
     #[test]

@@ -1,5 +1,12 @@
-use super::{Artwork, Command, Event, Snapshot, Source, Target};
-use std::{sync::mpsc::SyncSender, thread, time::Duration};
+use super::{
+    Artwork, Command, Event, Snapshot, Source, Target,
+    recovery::{Recovery, Session, ThumbnailPublication},
+};
+use std::{
+    sync::mpsc::SyncSender,
+    thread,
+    time::{Duration, Instant},
+};
 use windows::{
     Foundation::TypedEventHandler,
     Media::{
@@ -27,35 +34,65 @@ use windows::{
 };
 
 pub(super) fn run(mut source: Source) {
-    let _ = run_smtc(&mut source);
-}
-
-fn run_smtc(source: &mut Source) -> Result<()> {
-    let _apartment = Apartment::init()?;
-    let window = Window::create()?;
-    let mut player = Smtc::new(&window)?;
-    let mut previous: Option<Snapshot> = None;
-    while let Ok(changed) = source.updates.has_changed() {
-        if changed {
-            let update = source.updates.borrow_and_update().clone();
-            if let Some(snapshot) = &update {
-                if previous
-                    .as_ref()
-                    .is_some_and(|old| old.target.stream != snapshot.target.stream)
-                {
-                    player.clear();
-                    previous = None;
-                }
-                player.update(snapshot, previous.as_ref(), &source.events)?;
-            } else {
-                player.clear();
+    let mut worker = Recovery::default();
+    while worker.tick(&mut source, Instant::now(), WindowsSession::open) {
+        if let Some(session) = &mut worker.session {
+            let player = &mut session.player;
+            if let Some(result) = player.thumbnail.tick(Instant::now(), |artwork| {
+                player.display.SetThumbnail(artwork)?;
+                player.display.Update()
+            }) {
+                source.diagnostic.send_replace(
+                    result
+                        .err()
+                        .map(|error| format!("Windows media cover art: {error}")),
+                );
             }
-            previous = update;
+            session.window.pump();
         }
-        window.pump();
         thread::sleep(Duration::from_millis(25));
     }
-    Ok(())
+}
+
+struct WindowsSession {
+    // Rust drops fields in declaration order. Release SMTC before destroying
+    // its window, then uninitialize WinRT last on this same thread.
+    player: Smtc,
+    window: Window,
+    _apartment: Apartment,
+}
+
+impl WindowsSession {
+    fn open() -> Result<Self> {
+        let apartment = Apartment::init()?;
+        let window = Window::create()?;
+        let player = Smtc::new(&window)?;
+        Ok(Self {
+            player,
+            window,
+            _apartment: apartment,
+        })
+    }
+}
+
+impl Session for WindowsSession {
+    type Error = windows::core::Error;
+
+    fn apply(
+        &mut self,
+        next: Option<&Snapshot>,
+        mut previous: Option<&Snapshot>,
+        events: &SyncSender<Event>,
+    ) -> Result<()> {
+        if previous.is_some_and(|old| Some(old.target.stream) != next.map(|s| s.target.stream)) {
+            self.player.clear()?;
+            previous = None;
+        }
+        if let Some(snapshot) = next {
+            self.player.update(snapshot, previous, events)?;
+        }
+        Ok(())
+    }
 }
 
 struct Apartment;
@@ -120,6 +157,7 @@ struct Smtc {
     controls: SystemMediaTransportControls,
     display: SystemMediaTransportControlsDisplayUpdater,
     handler: Option<i64>,
+    thumbnail: ThumbnailPublication<RandomAccessStreamReference>,
 }
 
 impl Smtc {
@@ -136,6 +174,7 @@ impl Smtc {
             controls,
             display,
             handler: None,
+            thumbnail: ThumbnailPublication::default(),
         })
     }
 
@@ -159,10 +198,11 @@ impl Smtc {
             music.SetTitle(&HSTRING::from(snapshot.track.display_title()))?;
             music.SetArtist(&HSTRING::from(snapshot.track.artist.as_str()))?;
             music.SetAlbumTitle(&HSTRING::from(snapshot.track.album.as_str()))?;
-            if let Some(artwork) = snapshot.artwork.as_ref().and_then(thumbnail) {
-                let _ = self.display.SetThumbnail(&artwork);
-            }
             self.display.Update()?;
+            self.thumbnail.replace(
+                snapshot.artwork.as_ref().and_then(thumbnail),
+                Instant::now(),
+            );
         }
         if previous.is_none_or(|old| old.playing != snapshot.playing) {
             self.controls.SetPlaybackStatus(if snapshot.playing {
@@ -178,10 +218,7 @@ impl Smtc {
     }
 
     fn set_handler(&mut self, target: Option<Target>, events: &SyncSender<Event>) -> Result<()> {
-        if let Some(handler) = self.handler {
-            self.controls.RemoveButtonPressed(handler)?;
-            self.handler = None;
-        }
+        self.remove_handler()?;
         if let Some(target) = target {
             let events = events.clone();
             let handler = TypedEventHandler::new(
@@ -203,20 +240,29 @@ impl Smtc {
         Ok(())
     }
 
-    fn clear(&mut self) {
-        let _ = self.controls.SetIsEnabled(false);
-        let _ = self.controls.SetPlaybackStatus(MediaPlaybackStatus::Closed);
-        if let Some(handler) = self.handler.take() {
-            let _ = self.controls.RemoveButtonPressed(handler);
+    fn remove_handler(&mut self) -> Result<()> {
+        if let Some(handler) = self.handler {
+            self.controls.RemoveButtonPressed(handler)?;
+            self.handler = None;
         }
-        let _ = self.display.ClearAll();
-        let _ = self.display.Update();
+        Ok(())
+    }
+
+    fn clear(&mut self) -> Result<()> {
+        self.thumbnail.replace(None, Instant::now());
+        // Attempt every cleanup operation even if the shell rejected an earlier one.
+        self.controls
+            .SetIsEnabled(false)
+            .and(self.controls.SetPlaybackStatus(MediaPlaybackStatus::Closed))
+            .and(self.remove_handler())
+            .and(self.display.ClearAll())
+            .and(self.display.Update())
     }
 }
 
 impl Drop for Smtc {
     fn drop(&mut self) {
-        self.clear();
+        let _ = self.clear();
     }
 }
 
