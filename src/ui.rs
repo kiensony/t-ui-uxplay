@@ -3,7 +3,7 @@ mod lyric_layout;
 
 use crate::{
     dacp::Command,
-    settings::{Dialog, Field, Input, Mode, Palette},
+    settings::{AudioMode, Dialog, Field, Input, Mode, Palette, RestartChoice},
     spectrum::{BAND_COUNT, Spectrum},
     state::{LyricLines, Player, PresenceStatus, Visualizer, format_time},
 };
@@ -72,6 +72,7 @@ pub enum Action {
     Discord,
     CycleVisualizer,
     OpenSettings,
+    RetryReceiver,
     Settings(Input),
     Scroll(i8),
     AdjustLyricSync(i64),
@@ -110,12 +111,13 @@ pub struct Screen {
     pub scroll_max: usize,
     transport: bool,
     settings: Rect,
+    retry: Rect,
     modal: Option<SettingsScreen>,
 }
 
 struct SettingsScreen {
     area: Rect,
-    targets: [Option<(Rect, Input)>; 6],
+    targets: [Option<(Rect, Input)>; 7],
 }
 
 impl Screen {
@@ -131,6 +133,9 @@ impl Screen {
         }
         if self.settings.contains(position) {
             return Some(Action::OpenSettings);
+        }
+        if self.retry.contains(position) {
+            return Some(Action::RetryReceiver);
         }
         let index = self
             .buttons
@@ -162,6 +167,9 @@ impl Screen {
                 && !matches!(key.code, KeyCode::Up | KeyCode::Down))
         {
             return None;
+        }
+        if key.code == KeyCode::Char('r') && !self.retry.is_empty() {
+            return Some(Action::RetryReceiver);
         }
         key_action(key.code)
             .filter(|action| self.transport || !matches!(action, Action::Transport(_)))
@@ -204,7 +212,7 @@ pub fn draw(
             frame,
             dialog,
             area,
-            player.receiver_unavailable,
+            player.receiver_error.is_some(),
         ));
         return screen;
     }
@@ -232,13 +240,27 @@ pub fn draw(
 
     screen.settings = header_line(colors, frame, player, name, header);
     draw_progress(colors, frame, player, progress);
-    screen.buttons[3] = draw_discord(colors, frame, player, footer);
-    let help = if player.connected && !player.transport && hints.width >= 80 {
-        "v View  ↑↓ Scroll  [] Sync  d Discord  q Quit  ·  Sender controls unavailable"
-    } else if hints.width >= 68 {
-        "p Space n Playback  v View  ↑↓ Scroll  [] Sync  d Discord  q Quit"
+    let discord = draw_discord(colors, frame, player, footer);
+    screen.buttons[3] = discord;
+    let controls_width = footer
+        .right()
+        .saturating_sub(discord.right())
+        .saturating_sub(1);
+    let transport_hint = Rect::new(
+        footer.right() - controls_width,
+        footer.y,
+        controls_width,
+        footer.height,
+    );
+    draw_transport_hint(colors, frame, player, transport_hint);
+    let help = if hints.width >= 70 {
+        "v View  ↑↓ Scroll  [ Lyrics later  ] Lyrics earlier  d Discord  q Quit"
+    } else if hints.width >= 48 {
+        "v View  [ Lyrics later  ] Lyrics earlier  q Quit"
+    } else if hints.width >= 32 {
+        "[ Lyrics later  ] Lyrics earlier"
     } else {
-        "v View  q Quit  ↑↓ Scroll  [] Sync  d Discord"
+        "[ ] Lyrics timing  q Quit"
     };
     frame.render_widget(
         Paragraph::new(help).style(Style::new().fg(colors.muted)),
@@ -265,9 +287,13 @@ pub fn draw(
         (track, lyrics)
     };
 
-    let (cover, buttons) = draw_track(colors, frame, player, name, track, wide, renderer);
-    screen.cover = cover;
-    screen.buttons[..3].copy_from_slice(&buttons);
+    if let Some(error) = &player.receiver_error {
+        screen.retry = draw_receiver_error(colors, frame, track, error);
+    } else {
+        let (cover, buttons) = draw_track(colors, frame, player, name, track, wide, renderer);
+        screen.cover = cover;
+        screen.buttons[..3].copy_from_slice(&buttons);
+    }
     (screen.scroll_top, screen.scroll_max) =
         draw_lyrics(colors, frame, player, lyrics, now, &mut renderer.lyrics);
     if let Some(dialog) = dialog {
@@ -283,7 +309,7 @@ pub fn draw(
             frame,
             dialog,
             area,
-            player.receiver_unavailable,
+            player.receiver_error.is_some(),
         ));
         screen.cover = None;
     }
@@ -297,9 +323,13 @@ fn header_line(
     name: &str,
     area: Rect,
 ) -> Rect {
-    let (status, color) = if player.receiver_unavailable {
+    let (status, color) = if player.receiver_error.is_some() {
         ("Receiver unavailable", colors.warning)
-    } else if player.connected {
+    } else if player.restarting {
+        ("Restarting AirPlay…", colors.warning)
+    } else if player.switch_pending && player.ready {
+        ("Switch queued", colors.accent)
+    } else if player.connected || player.sender_connected {
         ("Connected", colors.accent)
     } else if player.ready {
         ("Ready", colors.muted)
@@ -361,10 +391,10 @@ fn draw_settings(
 ) -> SettingsScreen {
     let mut screen = SettingsScreen {
         area,
-        targets: [None; 6],
+        targets: [None; 7],
     };
     frame.render_widget(Clear, area);
-    let content = if area.width >= 12 && area.height >= 8 {
+    let content = if area.width >= 12 && area.height >= 9 {
         let shell = card(colors, " Settings ");
         let content = shell.inner(area);
         frame.render_widget(shell, area);
@@ -386,12 +416,23 @@ fn draw_settings(
         content.width - 2 * inset,
         content.height,
     );
-    let help = u16::from(content.height >= 8);
+    let help = u16::from(content.height >= 9);
     match dialog.mode {
         Mode::Edit => {
-            let text_height = if content.height >= 10 { 2 } else { 1 };
-            let [name, lyrics, view, palette, discord, notice, save, hints] = Layout::vertical([
+            let text_height = if content.height >= 12 { 2 } else { 1 };
+            let [
+                name,
+                lyrics,
+                view,
+                palette,
+                timing,
+                discord,
+                notice,
+                save,
+                hints,
+            ] = Layout::vertical([
                 Constraint::Length(text_height),
+                Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
@@ -435,6 +476,11 @@ fn draw_settings(
             } else {
                 format!("Online lyrics  {lyrics_value} ›")
             };
+            let timing_label = if timing.width >= 35 {
+                "Playback timing"
+            } else {
+                "Timing"
+            };
             for (field, label, row) in [
                 (Field::Lyrics, lyrics_label, lyrics),
                 (
@@ -446,6 +492,11 @@ fn draw_settings(
                     Field::Palette,
                     format!("Color palette  {} ›", dialog.draft.palette.label()),
                     palette,
+                ),
+                (
+                    Field::AudioMode,
+                    format!("{timing_label}  {} ›", dialog.draft.audio_mode.label()),
+                    timing,
                 ),
             ] {
                 frame.render_widget(
@@ -478,64 +529,77 @@ fn draw_settings(
                 (lyrics, Field::Lyrics),
                 (view, Field::View),
                 (palette, Field::Palette),
+                (timing, Field::AudioMode),
                 (discord, Field::DiscordAppId),
                 (save, Field::Save),
             ]
             .map(|(area, field)| (!dialog.locked(field)).then_some((area, Input::Activate(field))));
         }
-        Mode::Confirm { rename } => {
+        Mode::Confirm {
+            timing_changed,
+            choice,
+        } => {
+            let options = RestartChoice::options(timing_changed);
             let [message, buttons, hints] = Layout::vertical([
                 Constraint::Fill(1),
-                Constraint::Length(1),
+                Constraint::Length(options.len() as u16),
                 Constraint::Length(help),
             ])
             .areas(content);
-            frame.render_widget(
-                Paragraph::new(format!(
-                    "Rename to {}?\nThe connected sender will be disconnected.",
-                    dialog.name().trim()
-                ))
-                .wrap(Wrap { trim: true }),
-                message,
-            );
-            let [_, cancel, _, confirm] = Layout::horizontal([
-                Constraint::Fill(1),
-                Constraint::Length(8),
-                Constraint::Length(1),
-                Constraint::Length(8),
-            ])
-            .areas(buttons);
-            screen.targets[0] = Some((
-                dialog_button(colors, frame, cancel, " Cancel ", !rename),
-                Input::Confirm(false),
-            ));
-            screen.targets[1] = Some((
-                dialog_button(colors, frame, confirm, " Rename ", rename),
-                Input::Confirm(true),
-            ));
+            let name = dialog.name().trim();
+            let prompt = if timing_changed {
+                let mode = dialog.draft.audio_mode.label();
+                format!(
+                    "Switch to {mode}?\nSwitching now will stop playback. Reconnect to “{name}” in Apple Music."
+                )
+            } else {
+                format!("Rename to {name}?\nThe connected sender will be disconnected.")
+            };
+            frame.render_widget(Paragraph::new(prompt).wrap(Wrap { trim: true }), message);
+            for (index, (&option, row)) in options
+                .iter()
+                .zip(
+                    Layout::vertical(options.iter().map(|_| Constraint::Length(1)))
+                        .split(buttons)
+                        .iter()
+                        .copied(),
+                )
+                .enumerate()
+            {
+                let label = match option {
+                    RestartChoice::Cancel => " Cancel ",
+                    RestartChoice::AfterDisconnect => " Switch after disconnect ",
+                    RestartChoice::Now if timing_changed => " Switch now ",
+                    RestartChoice::Now => " Rename ",
+                };
+                screen.targets[index] = Some((
+                    dialog_button(colors, frame, row, label, choice == option),
+                    Input::Confirm(option),
+                ));
+            }
             frame.render_widget(
                 Paragraph::new("Tab/Shift+Tab · Enter · Esc").style(Style::new().fg(colors.muted)),
                 hints,
             );
         }
-        Mode::Starting | Mode::Restoring => {
+        Mode::Starting { .. } | Mode::Restoring => {
             let [message, notice, hints] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Fill(1),
                 Constraint::Length(help),
             ])
             .areas(content);
-            let text = if dialog.mode == Mode::Starting {
-                "Waiting for AirPlay…"
-            } else {
+            let text = if dialog.mode == Mode::Restoring {
                 "Restoring the previous receiver…"
+            } else {
+                "Restarting AirPlay…"
             };
             frame.render_widget(
                 Paragraph::new(text).style(Style::new().fg(colors.muted)),
                 message,
             );
             draw_notice(colors, frame, dialog, false, notice);
-            let escape = if dialog.mode == Mode::Starting {
+            let escape = if matches!(dialog.mode, Mode::Starting { cancel: true }) {
                 "Esc · Cancel"
             } else {
                 "Esc · Close"
@@ -613,6 +677,23 @@ fn draw_notice(colors: &Colors, frame: &mut Frame, dialog: &Dialog, unavailable:
     if let Some(error) = &dialog.media_error {
         lines.push(Line::from(error.as_str()));
     }
+    if lines.is_empty() && dialog.mode == Mode::Edit {
+        let help = if dialog.switch_pending {
+            Some("Switch queued until the iPhone disconnects.")
+        } else if dialog.focus == Field::AudioMode {
+            Some(match dialog.draft.audio_mode {
+                AudioMode::Responsive => "Hear play, pause, and skip sooner.",
+                AudioMode::Synced => {
+                    "Follow the iPhone’s lyrics or video. Pause and skip can take about two seconds."
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(help) = help {
+            lines.push(Line::styled(help, Style::new().fg(colors.muted)));
+        }
+    }
     frame.render_widget(
         Paragraph::new(lines)
             .style(Style::new().fg(colors.warning))
@@ -647,6 +728,21 @@ fn dialog_button(
     area
 }
 
+fn draw_receiver_error(colors: &Colors, frame: &mut Frame, area: Rect, error: &str) -> Rect {
+    let shell = card(colors, " AirPlay ");
+    let content = shell.inner(area);
+    frame.render_widget(shell, area);
+    let [message, retry] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(content);
+    frame.render_widget(
+        Paragraph::new(error)
+            .style(Style::new().fg(colors.warning))
+            .wrap(Wrap { trim: true }),
+        message,
+    );
+    dialog_button(colors, frame, retry, " r Retry ", true)
+}
+
 fn draw_track(
     colors: &Colors,
     frame: &mut Frame,
@@ -668,46 +764,50 @@ fn draw_track(
         return (None, [Rect::ZERO; 3]);
     }
 
-    let [media, controls, details] = if (wide || player.visualizer.is_some()) && content.height >= 5
-    {
-        Layout::vertical([
-            Constraint::Fill(1),
-            Constraint::Length(1),
-            Constraint::Length(3),
-        ])
-        .areas(content)
-    } else {
-        let [details, controls] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(content);
-        [Rect::ZERO, controls, details]
-    };
-    let lines = if let Some(track) = &player.track {
-        vec![
+    let has_media = player.connected
+        || player.track.is_some()
+        || player.artwork.is_some()
+        || player.spectrum.is_some();
+    let [media, controls, details] =
+        if has_media && (wide || player.visualizer.is_some()) && content.height >= 5 {
+            Layout::vertical([
+                Constraint::Fill(1),
+                Constraint::Length(1),
+                Constraint::Length(3),
+            ])
+            .areas(content)
+        } else {
+            let [details, controls] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(content);
+            [Rect::ZERO, controls, details]
+        };
+    let details_text = if let Some(track) = &player.track {
+        Paragraph::new(vec![
             Line::styled(track.display_title(), Style::new().fg(colors.text).bold()),
             Line::styled(track.artist.as_str(), Style::new().fg(colors.accent)),
             Line::styled(track.album.as_str(), Style::new().fg(colors.muted)),
-        ]
+        ])
     } else {
         let message = if player.connected {
             Cow::Borrowed("Waiting for track details")
+        } else if player.sender_connected {
+            Cow::Borrowed("Start playback on your iPhone")
         } else if player.reconnect {
             Cow::Owned(format!("Reconnect to {name} in Apple Music"))
-        } else if player.receiver_unavailable {
-            Cow::Borrowed("Open Settings to retry")
+        } else if player.ready {
+            Cow::Owned(format!(
+                "On your iPhone, open\nNow Playing → AirPlay → {name}"
+            ))
         } else {
-            Cow::Borrowed("Select receiver in Apple Music")
+            Cow::Borrowed("Waiting for AirPlay…")
         };
-        vec![Line::styled(message, Style::new().fg(colors.muted))]
+        Paragraph::new(message)
+            .style(Style::new().fg(colors.muted))
+            .wrap(Wrap { trim: true })
     };
-    let details_text = Paragraph::new(lines).centered();
-    let details_text = if player.track.is_none() {
-        details_text.wrap(Wrap { trim: true })
-    } else {
-        details_text
-    };
-    frame.render_widget(details_text, details);
+    frame.render_widget(details_text.centered(), details);
 
-    let buttons = draw_transport(colors, frame, player.transport, controls);
+    let buttons = draw_transport(colors, frame, player, controls);
     if let Some(visualizer) = player.visualizer {
         draw_visualizer(colors, frame, media, visualizer, player.spectrum.as_ref());
         return (None, buttons);
@@ -927,12 +1027,18 @@ fn draw_lyrics(
         .as_ref()
         .map_or_else(|| view.lines.sync_label(), |layout| layout.sync_label);
     let mut title = String::from(" Lyrics");
+    if player.lyric_offset_ms != 0 {
+        let seconds = player.lyric_offset_ms.unsigned_abs() as f64 / 1000.0;
+        let direction = if player.lyric_offset_ms > 0 {
+            "earlier"
+        } else {
+            "later"
+        };
+        title.push_str(&format!(" · {seconds:.2} s {direction}"));
+    }
     if let Some(sync) = sync_label {
         title.push_str(" · ");
         title.push_str(sync);
-    }
-    if player.lyric_offset_ms != 0 {
-        title.push_str(&format!(" {:+} ms", player.lyric_offset_ms));
     }
     title.push(' ');
     let shell = card(colors, title);
@@ -1236,7 +1342,7 @@ fn palette_selection_previews_the_player_colors() {
         let header = &buffer[(1, 0)];
         let hint = &buffer[(1, 31)];
         assert_eq!(header.symbol(), "A");
-        assert_eq!(hint.symbol(), "p");
+        assert_eq!(hint.symbol(), "v");
         (header.fg, hint.fg)
     };
 
@@ -1257,6 +1363,85 @@ fn palette_selection_previews_the_player_colors() {
 }
 
 #[cfg(test)]
+#[test]
+fn lyrics_shortcuts_and_unavailable_playback_controls_are_clear() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut terminal = Terminal::new(TestBackend::new(72, 20)).unwrap();
+    let now = Instant::now();
+    let mut player = Player::default();
+    player.sender_connected = true;
+    player.adjust_lyric_sync(500);
+    let mut renderer = Renderer::new(false);
+    let mut render = |player: &Player| -> String {
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    player,
+                    "Living Room",
+                    &mut renderer,
+                    now,
+                    None,
+                    Palette::Default,
+                );
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    };
+    let text = render(&player);
+    assert!(text.contains("Use playback controls on your iPhone"));
+    assert!(text.contains("Start playback on your iPhone"));
+    assert!(text.contains("[ Lyrics later  ] Lyrics earlier"));
+    assert!(text.contains("0.50 s earlier"));
+    assert!(!text.contains("Space"));
+    player.connected = true;
+    player.transport = true;
+    for (playing, hint) in [(false, "Space Play  n Next"), (true, "Space Pause  n Next")] {
+        player.playing = Some(playing);
+        assert!(render(&player).contains(hint));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn connection_instructions_show_a_long_speaker_name() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
+    let mut player = Player::default();
+    player.ready = true;
+    let name = format!("{}TAILNAME", "Z".repeat(42));
+    terminal
+        .draw(|frame| {
+            draw(
+                frame,
+                &player,
+                &name,
+                &mut Renderer::new(false),
+                Instant::now(),
+                None,
+                Palette::Default,
+            );
+        })
+        .unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(text.contains("Now Playing → AirPlay"));
+    assert!(text.contains("TAILNAME"));
+}
+
 #[test]
 fn settings_dialog_owns_input_and_uses_a_fullscreen_compact_layout() {
     use crate::settings::{Intent, Overrides, Store};
@@ -1318,7 +1503,7 @@ fn settings_dialog_owns_input_and_uses_a_fullscreen_compact_layout() {
         );
         assert!(overlay.cover.is_none());
         assert_eq!(overlay.click(base.buttons[3].x, base.buttons[3].y), None);
-        for field in [Field::Palette, Field::DiscordAppId] {
+        for field in [Field::Palette, Field::DiscordAppId, Field::AudioMode] {
             let (area, _) = overlay
                 .modal
                 .as_ref()
@@ -1386,13 +1571,53 @@ fn draw_progress(colors: &Colors, frame: &mut Frame, player: &Player, area: Rect
     );
 }
 
-fn draw_transport(colors: &Colors, frame: &mut Frame, enabled: bool, area: Rect) -> [Rect; 3] {
-    let labels = if area.width >= 30 {
-        [" Previous ", " Play/Pause ", " Next "]
-    } else if area.width >= 11 {
-        [" ⏮ ", " ⏯ ", " ⏭ "]
+fn play_button_label(playing: Option<bool>) -> &'static str {
+    match playing {
+        Some(true) => " Pause ",
+        Some(false) => " Play ",
+        None => " Play/Pause ",
+    }
+}
+
+fn draw_transport_hint(colors: &Colors, frame: &mut Frame, player: &Player, area: Rect) {
+    let hint = if player.transport {
+        let play = play_button_label(player.playing).trim();
+        if area.width >= 32 {
+            Cow::Owned(format!("p Prev  Space {play}  n Next"))
+        } else {
+            Cow::Owned(format!("Space {play}"))
+        }
+    } else if player.connected || player.sender_connected {
+        Cow::Borrowed(if area.width >= 36 {
+            "Use playback controls on your iPhone"
+        } else {
+            "Use iPhone controls"
+        })
     } else {
-        ["⏮", "⏯", "⏭"]
+        return;
+    };
+    if hint.width() <= usize::from(area.width) {
+        frame.render_widget(
+            Paragraph::new(hint)
+                .style(Style::new().fg(colors.muted))
+                .right_aligned(),
+            area,
+        );
+    }
+}
+
+fn draw_transport(colors: &Colors, frame: &mut Frame, player: &Player, area: Rect) -> [Rect; 3] {
+    let (icon, padded_icon) = match player.playing {
+        Some(true) => ("⏸", " ⏸ "),
+        Some(false) => ("▶", " ▶ "),
+        None => ("⏯", " ⏯ "),
+    };
+    let labels = if area.width >= 30 {
+        [" Previous ", play_button_label(player.playing), " Next "]
+    } else if area.width >= 11 {
+        [" ⏮ ", padded_icon, " ⏭ "]
+    } else {
+        ["⏮", icon, "⏭"]
     };
     let gap = u16::from(area.width >= 5);
     let width = labels.iter().map(|label| label.width() as u16).sum::<u16>() + 2 * gap;
@@ -1400,7 +1625,7 @@ fn draw_transport(colors: &Colors, frame: &mut Frame, enabled: bool, area: Rect)
         return [Rect::ZERO; 3];
     }
     let mut x = area.x + (area.width - width) / 2;
-    let style = if enabled {
+    let style = if player.transport {
         Style::new().fg(colors.text).bg(colors.border)
     } else {
         Style::new().fg(colors.dim).bg(colors.background)

@@ -164,6 +164,7 @@ fn run_terminal(options: Options, media: media::Client) -> Result<()> {
             Some(Action::Quit) => break,
             Some(Action::Transport(command)) => app.transport(command),
             Some(Action::OpenSettings) => app.open_settings(),
+            Some(Action::RetryReceiver) => app.retry_receiver(Instant::now()),
             Some(Action::Settings(input)) => app.settings_input(input, Instant::now()),
             Some(Action::Discord) => {
                 sharing.enabled = !sharing.enabled;
@@ -190,7 +191,6 @@ fn run_terminal(options: Options, media: media::Client) -> Result<()> {
 #[derive(Default)]
 struct Session {
     player: Player,
-    sender_connected: bool,
     diagnostic: Option<String>,
     // A sender can temporarily withdraw its DACP credentials during a stream.
     sender_id: Option<String>,
@@ -220,17 +220,17 @@ impl Session {
                     advertised.get_or_insert(log.received_at);
                 }
                 LogEvent::Connected => {
-                    self.sender_connected = true;
+                    self.player.sender_connected = true;
                     self.player.connected = true;
                 }
                 LogEvent::StreamStarted => {
-                    self.sender_connected = true;
+                    self.player.sender_connected = true;
                     self.start_stream(dacp);
                     receiver.spectrum.clear();
                 }
                 LogEvent::StreamStopped | LogEvent::Disconnected => {
                     if log.event == LogEvent::Disconnected {
-                        self.sender_connected = false;
+                        self.player.sender_connected = false;
                     }
                     self.stop_stream(dacp, now);
                     receiver.spectrum.clear();
@@ -295,10 +295,11 @@ impl Session {
     fn reset_receiver(&mut self, dacp: &dacp::Worker, now: Instant) {
         self.stop_stream(dacp, now);
         self.player.ready = false;
-        self.player.receiver_unavailable = false;
+        self.player.receiver_error = None;
+        self.player.restarting = false;
         self.player.reconnect = false;
         self.player.spectrum = None;
-        self.sender_connected = false;
+        self.player.sender_connected = false;
         self.diagnostic = None;
     }
 
@@ -329,7 +330,7 @@ impl Session {
     }
 
     fn media_snapshot(&self, now: Instant) -> Option<media::Snapshot> {
-        let playback = self.playback.as_ref()?;
+        let playing = self.playing(now)?;
         Some(media::Snapshot {
             target: self.media_target(),
             track: self.player.track.clone().unwrap_or_default(),
@@ -337,9 +338,15 @@ impl Session {
                 revision: self.player.artwork_revision,
                 image: image.clone(),
             }),
-            playing: playback.is_playing(now, self.last_audio),
+            playing,
             can_control: self.player.transport,
         })
+    }
+
+    fn playing(&self, now: Instant) -> Option<bool> {
+        self.playback
+            .as_ref()
+            .map(|playback| playback.is_playing(now, self.last_audio))
     }
 
     fn native_command(&self, event: media::Event) -> Option<dacp::Command> {
@@ -616,7 +623,12 @@ mod tests {
         );
         fs::write(&binary, script).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut receiver = Receiver::start(std::process::Command::new(&binary), "Test").unwrap();
+        let mut receiver = Receiver::start(
+            std::process::Command::new(&binary),
+            "Test",
+            settings::AudioMode::Responsive,
+        )
+        .unwrap();
         let dacp = dacp::Worker::spawn().unwrap();
         let mut session = Session::default();
         let deadline = Instant::now() + Duration::from_secs(2);

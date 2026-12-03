@@ -36,4 +36,4 @@ This proposal treats “quality” as UxPlay's recommended timing mode for liste
 
 ## If “quality” means a separate sound setting
 
-One feasible receiver-side choice is **output resampling quality**, which affects playback when the computer converts between sample rates. Prototype Standard (GStreamer quality 4) and High (10) on the branch feeding the speakers. The explicit resampler in the current player feeds the spectrum visualizer. Verify the speaker branch with a 44.1 kHz input and a 48 kHz output before exposing the choice. If included, persist it independently and apply both changes in one restart. [GStreamer audioresample](https://gstreamer.freedesktop.org/documentation/audioresample/index.html)
+UxPlay 1.73.7 already uses GStreamer's maximum resampling quality on the speaker output. The player has a separate resampler for the spectrum visualizer. The Playback timing choice controls when the receiver plays each audio buffer. [UxPlay audio renderer](https://github.com/FDH2/UxPlay/blob/v1.73.7/renderers/audio_renderer.c#L149) · [GStreamer audioresample](https://gstreamer.freedesktop.org/documentation/audioresample/index.html)

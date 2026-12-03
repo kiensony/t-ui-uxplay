@@ -120,10 +120,14 @@ pub enum Visualizer {
 #[derive(Default)]
 pub struct Player {
     pub ready: bool,
-    pub receiver_unavailable: bool,
+    pub receiver_error: Option<String>,
+    pub restarting: bool,
+    pub switch_pending: bool,
     pub reconnect: bool,
     pub connected: bool,
+    pub sender_connected: bool,
     pub transport: bool,
+    pub playing: Option<bool>,
     pub discord: PresenceStatus,
     pub lyrics_disabled: bool,
     pub track: Option<Track>,
@@ -195,6 +199,7 @@ impl Player {
         self.clear_track(now);
         self.connected = false;
         self.transport = false;
+        self.playing = None;
     }
 
     pub fn progress(&mut self, position: u32, duration: u32, now: Instant, wall_time: SystemTime) {

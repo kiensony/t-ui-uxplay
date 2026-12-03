@@ -1,4 +1,4 @@
-use crate::{dacp::Credentials, spectrum, state::Track};
+use crate::{dacp::Credentials, settings::AudioMode, spectrum, state::Track};
 use anyhow::{Context, Result};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 #[cfg(windows)]
@@ -36,12 +36,16 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    pub fn spawn(executable: Option<&Path>, name: &str) -> Result<Self> {
+    pub fn spawn(executable: Option<&Path>, name: &str, audio_mode: AudioMode) -> Result<Self> {
         let player = std::env::current_exe().ok();
-        Self::start(receiver_command(executable, player.as_deref()), name)
+        Self::start(
+            receiver_command(executable, player.as_deref()),
+            name,
+            audio_mode,
+        )
     }
 
-    pub(crate) fn start(mut command: Command, name: &str) -> Result<Self> {
+    pub(crate) fn start(mut command: Command, name: &str, audio_mode: AudioMode) -> Result<Self> {
         let mut builder = tempfile::Builder::new();
         builder.prefix("t-ui-uxplay-");
         #[cfg(unix)]
@@ -54,19 +58,28 @@ impl Receiver {
         let (reader, writer) = io::pipe()?;
         let (pcm, audio) = io::pipe()?;
         let spectrum = spectrum::Monitor::spawn(pcm)?;
+        // In synced mode ALAC buffers can arrive about two seconds before their playback time.
+        let visualizer_queue = match audio_mode {
+            AudioMode::Responsive => "max-size-buffers=8",
+            AudioMode::Synced => "max-size-buffers=512 max-size-time=3000000000",
+        };
         // UxPlay appends its clock sync setting to the last sink in this pipeline.
         let sink = format!(
             "tee name=visualizer \
-             visualizer. ! queue leaky=downstream max-size-buffers=8 ! audioconvert ! audioresample \
+             visualizer. ! queue leaky=downstream {visualizer_queue} ! audioconvert ! audioresample \
              ! audio/x-raw,format=S16LE,layout=interleaved,channels=1,rate={} \
              ! fdsink fd=0 sync=true async=false \
              visualizer. ! queue ! autoaudiosink",
             spectrum::SAMPLE_RATE,
         );
-        let mut child = command
+        command
             .arg("-rc")
             .arg(&config)
-            .args(["-n", name, "-nh", "-vs", "0", "-d", "1"])
+            .args(["-n", name, "-nh", "-vs", "0", "-d", "1"]);
+        if audio_mode == AudioMode::Synced {
+            command.arg("-async");
+        }
+        let mut child = command
             .arg("-md")
             .arg(&exports.metadata.path)
             .arg("-ca")
@@ -511,7 +524,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn receiver_export_directory_is_owner_only_and_removed_on_drop() {
-        let receiver = Receiver::start(Command::new("/usr/bin/true"), "Test").unwrap();
+        let receiver =
+            Receiver::start(Command::new("/usr/bin/true"), "Test", AudioMode::Responsive).unwrap();
         let path = receiver._directory.path().to_owned();
         let permissions = fs::metadata(&path).unwrap().permissions();
         assert_eq!(permissions.mode() & 0o077, 0);
@@ -555,7 +569,7 @@ mod tests {
     fn changing_senders_discards_progress_queued_before_discovery_of_the_new_sender() {
         let mut command = Command::new("sh");
         command.args(["-c", "exec sleep 30"]);
-        let mut receiver = Receiver::start(command, "Test").unwrap();
+        let mut receiver = Receiver::start(command, "Test", AudioMode::Responsive).unwrap();
         let (send, logs) = mpsc::channel();
         receiver.logs = logs;
         let now = Instant::now();

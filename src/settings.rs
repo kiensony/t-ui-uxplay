@@ -74,11 +74,37 @@ impl Palette {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioMode {
+    #[default]
+    Responsive,
+    Synced,
+}
+
+impl AudioMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Responsive => "Responsive",
+            Self::Synced => "Synced to iPhone",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Responsive => Self::Synced,
+            Self::Synced => Self::Responsive,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Settings {
     pub name: String,
     pub online_lyrics: bool,
     pub view: View,
+    #[serde(default)]
+    pub audio_mode: AudioMode,
     #[serde(default)]
     pub palette: Palette,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,6 +117,7 @@ impl Default for Settings {
             name: "t-ui-uxplay".into(),
             online_lyrics: true,
             view: View::Cover,
+            audio_mode: AudioMode::default(),
             palette: Palette::default(),
             discord_app_id: None,
         }
@@ -135,11 +162,26 @@ impl Overrides {
     }
 }
 
+#[derive(Deserialize, Serialize, Default)]
+struct SettingsFile {
+    #[serde(flatten)]
+    active: Settings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_receiver: Option<PendingReceiver>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PendingReceiver {
+    name: String,
+    audio_mode: AudioMode,
+}
+
 pub struct Store {
     path: Result<PathBuf, String>,
     pub saved: Settings,
     pub error: Option<String>,
     overrides: Overrides,
+    pending_receiver: Option<PendingReceiver>,
 }
 
 impl Store {
@@ -155,21 +197,25 @@ impl Store {
             Ok(path) => read(path).map_err(|error| format!("Could not load settings: {error:#}")),
             Err(error) => Err(error.clone()),
         };
-        let (saved, error) = match loaded {
-            Ok(saved) => (saved, None),
+        let (settings, error) = match loaded {
+            Ok(settings) => (settings, None),
             Err(error) => (
-                Settings {
-                    online_lyrics: false,
-                    ..Settings::default()
+                SettingsFile {
+                    active: Settings {
+                        online_lyrics: false,
+                        ..Settings::default()
+                    },
+                    pending_receiver: None,
                 },
                 Some(error),
             ),
         };
         Self {
             path,
-            saved,
+            saved: settings.active,
             error,
             overrides,
+            pending_receiver: settings.pending_receiver,
         }
     }
 
@@ -194,13 +240,62 @@ impl Store {
     }
 
     pub fn save(&mut self, draft: Settings) -> Result<()> {
-        let draft = draft.validated()?;
+        self.persist(SettingsFile {
+            active: draft.validated()?,
+            pending_receiver: None,
+        })
+    }
+
+    pub fn defer_receiver(&mut self, draft: Settings) -> Result<()> {
+        let mut active = draft.validated()?;
+        let pending_receiver = Some(PendingReceiver {
+            name: active.name.clone(),
+            audio_mode: active.audio_mode,
+        });
+        active.name.clone_from(&self.saved.name);
+        active.audio_mode = self.saved.audio_mode;
+        self.persist(SettingsFile {
+            active,
+            pending_receiver,
+        })
+    }
+
+    pub fn has_pending_receiver(&self) -> bool {
+        self.pending_receiver.is_some()
+    }
+
+    pub fn pending_draft(&self) -> Option<Settings> {
+        let pending = self.pending_receiver.as_ref()?;
+        Some(Settings {
+            name: pending.name.clone(),
+            audio_mode: pending.audio_mode,
+            ..self.saved.clone()
+        })
+    }
+
+    pub fn pending_matches(&self, draft: &Settings) -> bool {
+        self.pending_receiver.as_ref().is_some_and(|pending| {
+            pending.name == draft.name && pending.audio_mode == draft.audio_mode
+        })
+    }
+
+    pub fn clear_pending_receiver(&mut self) -> Result<()> {
+        // Stop attempting the switch even if the settings file is no longer writable.
+        if self.pending_receiver.take().is_some() {
+            self.save(self.saved.clone())
+                .context("Could not clear the queued AirPlay change")?;
+        }
+        Ok(())
+    }
+
+    fn persist(&mut self, settings: SettingsFile) -> Result<()> {
         let path = self
             .path
             .as_ref()
             .map_err(|error| anyhow::Error::msg(error.clone()))?;
-        write(path, &draft).context("Could not save settings")?;
-        self.saved = draft;
+        write(path, &settings).context("Could not save settings")?;
+        self.saved = settings.active;
+        self.pending_receiver = settings.pending_receiver;
         self.error = None;
         Ok(())
     }
@@ -225,20 +320,27 @@ fn absolute_env(name: &str) -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-fn read(path: &Path) -> Result<Settings> {
+fn read(path: &Path) -> Result<SettingsFile> {
     match File::open(path) {
-        Ok(file) => serde_json::from_reader::<_, Settings>(io::BufReader::new(file))?.validated(),
+        Ok(file) => {
+            let mut settings: SettingsFile = serde_json::from_reader(io::BufReader::new(file))?;
+            settings.active = settings.active.validated()?;
+            if let Some(pending) = &mut settings.pending_receiver {
+                pending.name = receiver_name(&pending.name).map_err(anyhow::Error::msg)?;
+            }
+            Ok(settings)
+        }
         Err(error)
             if error.kind() == io::ErrorKind::NotFound
                 && matches!(fs::symlink_metadata(path), Err(metadata) if metadata.kind() == io::ErrorKind::NotFound) =>
         {
-            Ok(Settings::default())
+            Ok(SettingsFile::default())
         }
         Err(error) => Err(error.into()),
     }
 }
 
-fn write(path: &Path, settings: &Settings) -> Result<()> {
+fn write(path: &Path, settings: &SettingsFile) -> Result<()> {
     let directory = path
         .parent()
         .context("Settings path has no parent directory")?;
@@ -258,14 +360,37 @@ pub enum Field {
     View,
     Palette,
     DiscordAppId,
+    AudioMode,
     Save,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartChoice {
+    Cancel,
+    AfterDisconnect,
+    Now,
+}
+
+impl RestartChoice {
+    pub fn options(timing_changed: bool) -> &'static [Self] {
+        if timing_changed {
+            &[Self::Cancel, Self::AfterDisconnect, Self::Now]
+        } else {
+            &[Self::Cancel, Self::Now]
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Edit,
-    Confirm { rename: bool },
-    Starting,
+    Confirm {
+        timing_changed: bool,
+        choice: RestartChoice,
+    },
+    Starting {
+        cancel: bool,
+    },
     Restoring,
 }
 
@@ -277,13 +402,14 @@ pub enum Input {
     Character(char),
     Backspace,
     Activate(Field),
-    Confirm(bool),
+    Confirm(RestartChoice),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Intent {
     Save,
-    Rename,
+    SwitchNow,
+    SwitchAfterDisconnect,
     Dismiss,
 }
 
@@ -293,6 +419,7 @@ pub struct Dialog {
     pub mode: Mode,
     pub error: Option<String>,
     pub media_error: Option<String>,
+    pub switch_pending: bool,
     pub text_selected: bool,
     overrides: Overrides,
 }
@@ -300,11 +427,12 @@ pub struct Dialog {
 impl Dialog {
     pub fn new(store: &Store) -> Self {
         let mut dialog = Self {
-            draft: store.saved.clone(),
+            draft: store.pending_draft().unwrap_or_else(|| store.saved.clone()),
             focus: Field::Name,
             mode: Mode::Edit,
             error: store.error.clone(),
             media_error: None,
+            switch_pending: store.has_pending_receiver(),
             text_selected: true,
             overrides: store.overrides.clone(),
         };
@@ -330,7 +458,7 @@ impl Dialog {
             Field::Name => self.overrides.name.is_some(),
             Field::Lyrics => self.overrides.no_online_lyrics,
             Field::DiscordAppId => self.overrides.discord_app_id.is_some(),
-            Field::View | Field::Palette | Field::Save => false,
+            Field::View | Field::Palette | Field::AudioMode | Field::Save => false,
         }
     }
 
@@ -340,6 +468,7 @@ impl Dialog {
             Field::Lyrics,
             Field::View,
             Field::Palette,
+            Field::AudioMode,
             Field::DiscordAppId,
             Field::Save,
         ]
@@ -371,22 +500,36 @@ impl Dialog {
     pub fn edit(&mut self, input: Input) -> Option<Intent> {
         match self.mode {
             _ if input == Input::Escape => Some(Intent::Dismiss),
-            Mode::Starting | Mode::Restoring => None,
-            Mode::Confirm { rename } => {
-                let rename = match input {
-                    Input::Enter => rename,
-                    Input::Confirm(choice) => choice,
-                    Input::Tab(_) => {
-                        self.mode = Mode::Confirm { rename: !rename };
+            Mode::Starting { .. } | Mode::Restoring => None,
+            Mode::Confirm {
+                timing_changed,
+                choice,
+            } => {
+                let options = RestartChoice::options(timing_changed);
+                let selection = match input {
+                    Input::Enter => choice,
+                    Input::Confirm(selection) if options.contains(&selection) => selection,
+                    Input::Tab(back) => {
+                        let index = options
+                            .iter()
+                            .position(|&option| option == choice)
+                            .unwrap_or(0);
+                        let offset = if back { options.len() - 1 } else { 1 };
+                        self.mode = Mode::Confirm {
+                            timing_changed,
+                            choice: options[(index + offset) % options.len()],
+                        };
                         return None;
                     }
                     _ => return None,
                 };
-                if rename {
-                    Some(Intent::Rename)
-                } else {
-                    self.mode = Mode::Edit;
-                    None
+                match selection {
+                    RestartChoice::Now => Some(Intent::SwitchNow),
+                    RestartChoice::AfterDisconnect => Some(Intent::SwitchAfterDisconnect),
+                    RestartChoice::Cancel => {
+                        self.mode = Mode::Edit;
+                        None
+                    }
                 }
             }
             Mode::Edit => {
@@ -469,6 +612,7 @@ impl Dialog {
             Field::Lyrics => self.draft.online_lyrics = !self.draft.online_lyrics,
             Field::View => self.draft.view = self.draft.view.next(),
             Field::Palette => self.draft.palette = self.draft.palette.next(),
+            Field::AudioMode => self.draft.audio_mode = self.draft.audio_mode.next(),
             Field::Save => return Some(Intent::Save),
         }
         None
@@ -478,6 +622,25 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_mode_survives_reload_and_defaults_to_responsive_in_older_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let old = r#"{"name":"Home","online_lyrics":false,"view":"cover"}"#;
+        fs::write(&path, old).unwrap();
+        let mut store = Store::open(Ok(path.clone()), Overrides::default());
+        let active = serde_json::to_value(&store.saved).unwrap();
+        assert_eq!(active["audio_mode"], "responsive");
+
+        let mut draft: serde_json::Value = serde_json::from_str(old).unwrap();
+        draft["audio_mode"] = "synced".into();
+        store.save(serde_json::from_value(draft).unwrap()).unwrap();
+        let reloaded = Store::open(Ok(path), Overrides::default());
+        let active = serde_json::to_value(&reloaded.saved).unwrap();
+        assert_eq!(active["audio_mode"], "synced");
+        assert_eq!(reloaded.name(), "Home");
+    }
 
     #[test]
     fn palette_defaults_for_older_settings_and_round_trips_through_the_dialog() {
@@ -570,6 +733,7 @@ mod tests {
                 name: "  ห้อง 音楽  ".into(),
                 online_lyrics: true,
                 view: View::Ribbons,
+                audio_mode: AudioMode::Responsive,
                 palette: Palette::default(),
                 discord_app_id: Some("12345".into()),
             })

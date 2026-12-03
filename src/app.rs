@@ -1,7 +1,7 @@
 use crate::{
     Session, dacp, lyrics, media,
     receiver::Receiver,
-    settings::{Dialog, Input, Intent, Mode, Settings, Store},
+    settings::{Dialog, Input, Intent, Mode, RestartChoice, Settings, Store},
 };
 use anyhow::Result;
 use std::{
@@ -18,7 +18,6 @@ pub struct App {
     receiver: Option<Receiver>,
     executable: Option<PathBuf>,
     startup: Option<Startup>,
-    receiver_error: Option<String>,
     dacp: dacp::Worker,
     lyrics: Option<lyrics::Worker>,
 }
@@ -30,7 +29,7 @@ struct Startup {
 
 enum Goal {
     Listen,
-    Save(Settings),
+    Save { draft: Settings, queued: bool },
     Restore(Option<String>),
 }
 
@@ -50,17 +49,33 @@ impl App {
             receiver: None,
             executable,
             startup: None,
-            receiver_error: None,
             dacp: dacp::Worker::spawn()?,
             lyrics,
         };
-        app.start(app.settings.name().to_owned(), Goal::Listen, now);
+        app.start_listening(now);
         Ok(app)
     }
 
     pub fn poll(&mut self, now: Instant) {
         self.poll_receiver(now);
+        // Use the current connection after draining logs. A sender that has
+        // already reconnected can keep playing until it next disconnects.
+        if self.receiver.is_some()
+            && self.startup.is_none()
+            && !self.session.player.sender_connected
+            && let Some(draft) = self.settings.pending_draft()
+        {
+            self.start(
+                Goal::Save {
+                    draft,
+                    queued: true,
+                },
+                now,
+            );
+        }
+        self.session.player.playing = self.session.playing(now);
         let player = &mut self.session.player;
+        player.switch_pending = self.settings.has_pending_receiver();
         player.spectrum = self
             .receiver
             .as_ref()
@@ -90,17 +105,24 @@ impl App {
 
     pub fn open_settings(&mut self) {
         let mut dialog = Dialog::new(&self.settings);
-        if let Some(error) = &self.receiver_error {
+        if let Some(error) = &self.session.player.receiver_error {
             dialog.error = Some(match dialog.error.take() {
                 Some(settings_error) => format!("{error}\n{settings_error}"),
                 None => error.clone(),
             });
         }
-        if matches!(
-            self.startup.as_ref().map(|start| &start.goal),
-            Some(Goal::Restore(_))
-        ) {
-            dialog.mode = Mode::Restoring;
+        if let Some(startup) = &self.startup {
+            match &startup.goal {
+                Goal::Listen => {}
+                Goal::Save { draft, queued } => {
+                    dialog.draft = draft.clone();
+                    dialog.mode = Mode::Starting { cancel: !queued };
+                }
+                Goal::Restore(error) => {
+                    dialog.error.clone_from(error);
+                    dialog.mode = Mode::Restoring;
+                }
+            }
         }
         self.dialog = Some(dialog);
     }
@@ -113,7 +135,7 @@ impl App {
             self.dialog = None;
             if matches!(
                 self.startup.as_ref().map(|start| &start.goal),
-                Some(Goal::Save(_))
+                Some(Goal::Save { queued: false, .. })
             ) {
                 self.restore(None, now);
             }
@@ -132,32 +154,76 @@ impl App {
 
         // Process connections reported while the terminal was waiting for input.
         self.poll_receiver(now);
-        let name = self.settings.name_for(&draft);
-        if name != self.settings.name() || self.receiver.is_none() {
-            if self.session.sender_connected && intent == Intent::Save {
-                if let Some(dialog) = &mut self.dialog {
-                    dialog.mode = Mode::Confirm { rename: false };
+        let timing_changed = draft.audio_mode != self.settings.saved.audio_mode;
+        let receiver_changed =
+            timing_changed || self.settings.name_for(&draft) != self.settings.name();
+        let defer = if receiver_changed && self.session.player.sender_connected {
+            match intent {
+                Intent::Save if !self.settings.pending_matches(&draft) => {
+                    if let Some(dialog) = &mut self.dialog {
+                        dialog.mode = Mode::Confirm {
+                            timing_changed,
+                            choice: RestartChoice::Cancel,
+                        };
+                    }
+                    return;
                 }
-            } else {
-                let name = name.to_owned();
-                self.start(name, Goal::Save(draft), now);
+                Intent::SwitchAfterDisconnect | Intent::Save => true,
+                _ => false,
             }
-        } else if let Err(error) = self.commit(draft) {
-            self.edit_error(format!("{error:#}"));
+        } else {
+            false
+        };
+        if !defer && (receiver_changed || self.receiver.is_none()) {
+            self.start(
+                Goal::Save {
+                    draft,
+                    queued: false,
+                },
+                now,
+            );
+        } else {
+            match self.commit(draft, defer) {
+                Ok(()) => self.dialog = None,
+                Err(error) => self.edit_error(format!("{error:#}")),
+            }
         }
     }
 
-    fn start(&mut self, name: String, goal: Goal, now: Instant) {
+    pub fn retry_receiver(&mut self, now: Instant) {
+        if self.session.player.receiver_error.is_some() {
+            self.start_listening(now);
+        }
+    }
+
+    fn start_listening(&mut self, now: Instant) {
+        let goal = self
+            .settings
+            .pending_draft()
+            .map_or(Goal::Listen, |draft| Goal::Save {
+                draft,
+                queued: true,
+            });
+        self.start(goal, now);
+    }
+
+    fn start(&mut self, goal: Goal, now: Instant) {
         self.reset_receiver(now);
+        self.session.player.restarting = !matches!(&goal, Goal::Listen);
         if let Some(dialog) = &mut self.dialog {
             match &goal {
                 Goal::Listen => {}
-                Goal::Save(_) => dialog.mode = Mode::Starting,
+                Goal::Save { queued, .. } => dialog.mode = Mode::Starting { cancel: !queued },
                 Goal::Restore(_) => dialog.mode = Mode::Restoring,
             }
         }
         let deadline = Instant::now() + STARTUP_TIMEOUT;
-        match Receiver::spawn(self.executable.as_deref(), &name) {
+        let settings = match &goal {
+            Goal::Save { draft, .. } => draft,
+            _ => &self.settings.saved,
+        };
+        let name = self.settings.name_for(settings);
+        match Receiver::spawn(self.executable.as_deref(), name, settings.audio_mode) {
             Ok(receiver) => {
                 self.receiver = Some(receiver);
                 self.startup = Some(Startup { goal, deadline });
@@ -168,7 +234,6 @@ impl App {
 
     fn reset_receiver(&mut self, now: Instant) {
         self.startup = None;
-        self.receiver_error = None;
         self.session.reset_receiver(&self.dacp, now);
         if let Some(lyrics) = &self.lyrics {
             lyrics.cancel();
@@ -196,7 +261,7 @@ impl App {
         }
         let Some(pending) = &self.startup else { return };
         // A working first-launch stream also confirms readiness on receivers with buffered logs.
-        // A rename still needs confirmation that the new name was advertised.
+        // A settings change still needs an advertisement before it can be saved.
         let active_stream = matches!(pending.goal, Goal::Listen)
             && (self.session.playback.is_some() || self.session.last_audio.is_some());
         let ready = advertised.is_some_and(|at| at <= pending.deadline) || active_stream;
@@ -206,6 +271,7 @@ impl App {
         let goal = self.startup.take().unwrap().goal;
         if ready {
             self.session.player.ready = true;
+            self.session.player.restarting = false;
             self.started(goal, now);
         } else {
             let mut error = "UxPlay did not advertise AirPlay within 10 seconds".to_owned();
@@ -219,9 +285,19 @@ impl App {
     fn started(&mut self, goal: Goal, now: Instant) {
         match goal {
             Goal::Listen => {}
-            Goal::Save(draft) => match self.commit(draft) {
-                Ok(()) => self.session.player.reconnect = !self.session.player.connected,
-                Err(error) => self.restore(Some(format!("{error:#}")), now),
+            Goal::Save { draft, queued } => match self.commit(draft.clone(), false) {
+                Ok(()) => {
+                    self.session.player.reconnect = !self.session.player.connected;
+                    if queued {
+                        if let Some(dialog) = &mut self.dialog {
+                            dialog.mode = Mode::Edit;
+                            dialog.switch_pending = false;
+                        }
+                    } else {
+                        self.dialog = None;
+                    }
+                }
+                Err(error) => self.failed(Goal::Save { draft, queued }, format!("{error:#}"), now),
             },
             Goal::Restore(error) => {
                 self.session.player.reconnect = !self.session.player.connected;
@@ -236,7 +312,13 @@ impl App {
 
     fn failed(&mut self, goal: Goal, error: String, now: Instant) {
         let error = match goal {
-            Goal::Save(_) => {
+            Goal::Save { draft, queued } => {
+                if !queued || self.dialog.is_none() {
+                    let dialog = self
+                        .dialog
+                        .get_or_insert_with(|| Dialog::new(&self.settings));
+                    dialog.draft = draft;
+                }
                 self.restore(Some(error), now);
                 return;
             }
@@ -246,16 +328,23 @@ impl App {
             _ => error,
         };
         self.reset_receiver(now);
-        self.session.player.receiver_unavailable = true;
-        self.receiver_error = Some(error.clone());
+        self.session.player.receiver_error = Some(error.clone());
         self.edit_error(error);
     }
 
     fn restore(&mut self, error: Option<String>, now: Instant) {
+        let error = match self.settings.clear_pending_receiver() {
+            Ok(()) => error,
+            Err(clear_error) => Some(match error {
+                Some(error) => format!("{error}\n{clear_error:#}"),
+                None => format!("{clear_error:#}"),
+            }),
+        };
         if let Some(dialog) = &mut self.dialog {
             dialog.error.clone_from(&error);
+            dialog.switch_pending = false;
         }
-        self.start(self.settings.name().to_owned(), Goal::Restore(error), now);
+        self.start(Goal::Restore(error), now);
     }
 
     fn edit_error(&mut self, error: String) {
@@ -265,12 +354,16 @@ impl App {
         }
     }
 
-    fn commit(&mut self, draft: Settings) -> Result<()> {
+    fn commit(&mut self, draft: Settings, defer: bool) -> Result<()> {
         let previous_view = self.settings.saved.view;
         let worker = (self.settings.online_lyrics_for(&draft) && self.lyrics.is_none())
             .then(lyrics::Worker::spawn)
             .transpose()?;
-        self.settings.save(draft)?;
+        if defer {
+            self.settings.defer_receiver(draft)?;
+        } else {
+            self.settings.save(draft)?;
+        }
         if let Some(worker) = worker {
             self.lyrics = Some(worker);
         }
@@ -285,7 +378,6 @@ impl App {
         if previous_view != self.settings.saved.view {
             self.session.player.visualizer = self.settings.saved.view.visualizer();
         }
-        self.dialog = None;
         Ok(())
     }
 }
@@ -294,7 +386,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::{
-        settings::{self, Overrides},
+        settings::{self, AudioMode, Overrides},
         state::Track,
     };
     use std::{fs, os::unix::fs::PermissionsExt, thread};
@@ -325,8 +417,20 @@ mod tests {
             let binary = directory.path().join("mock-uxplay");
             let body = r#"#!/bin/sh
 cd "$(dirname "$0")"
-while [ "$1" != -n ]; do shift; done
-case "$2" in
+mode=responsive
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -n) name="$2"; shift ;;
+        -async) mode=synced ;;
+    esac
+    shift
+done
+printf '%s %s\n' "$name" "$mode" >> launches
+if [ "$mode" = synced ]; then
+    if [ -f fail-synced ]; then printf 'dnssd_register_airplay failed\n'; exit 1; fi
+    while [ -f hold-synced ]; do sleep 0.01; done
+fi
+case "$name" in
     "音楽 Lounge")
         printf 'Initialized server socket(s)\n'
         while [ ! -f advertise ]; do sleep 0.01; done
@@ -337,9 +441,11 @@ case "$2" in
     Old) if [ -f old-fails ]; then exit 1; fi ;;
 esac
 printf 'register_dnssd: advertised AirPlay service with "Features" code = 0x527FFEE6\n'
-if [ "$2" = Old ] && [ -f connected ]; then
+if [ "$name" = Old ] && [ -f connected ]; then
     printf 'Open connections: 1\n'
     if [ -f stream-stopped ]; then printf 'TEARDOWN request,  96=1, 110=0\n'; fi
+    while [ ! -f disconnect ]; do sleep 0.01; done
+    printf 'Open connections: 0\n'
 fi
 exec sleep 60
 "#;
@@ -389,10 +495,28 @@ exec sleep 60
             self.input(Input::Activate(settings::Field::Save));
         }
 
+        fn defer_synced(&mut self) {
+            self.app.open_settings();
+            self.input(Input::Activate(settings::Field::AudioMode));
+            self.input(Input::Activate(settings::Field::Save));
+            self.input(Input::Tab(false));
+            self.input(Input::Enter);
+        }
+
         fn saved_name(&self) -> String {
+            self.reload_settings().name().to_owned()
+        }
+
+        fn reload_settings(&self) -> Store {
             Store::open(Ok(self.path.clone()), Overrides::default())
-                .name()
-                .to_owned()
+        }
+
+        fn launches(&self) -> Vec<String> {
+            fs::read_to_string(self.directory.path().join("launches"))
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
         }
     }
 
@@ -409,7 +533,7 @@ exec sleep 60
     fn first_launch_times_out_and_can_retry_the_same_receiver() {
         let mut fixture = Fixture::launch("音楽 Lounge", false, false);
         fixture.app.poll(Instant::now() + STARTUP_TIMEOUT);
-        assert!(fixture.app.session.player.receiver_unavailable);
+        assert!(fixture.app.session.player.receiver_error.is_some());
         fixture.app.open_settings();
         assert!(
             fixture
@@ -430,12 +554,57 @@ exec sleep 60
     }
 
     #[test]
+    fn retry_on_the_player_screen_restarts_the_saved_receiver() {
+        use crate::ui::{self, Action, Renderer};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut fixture = Fixture::launch("音楽 Lounge", false, false);
+        let deadline = fixture.app.startup.as_ref().unwrap().deadline;
+        fixture.app.poll(deadline);
+        let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
+        let mut screen = ui::Screen::default();
+        terminal
+            .draw(|frame| {
+                screen = ui::draw(
+                    frame,
+                    &fixture.app.session.player,
+                    fixture.app.settings.name(),
+                    &mut Renderer::new(false),
+                    deadline,
+                    None,
+                    settings::Palette::Default,
+                );
+            })
+            .unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("UxPlay did not advertise"));
+        assert_eq!(
+            screen.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
+            Some(Action::RetryReceiver),
+        );
+        fs::write(fixture.directory.path().join("advertise"), "").unwrap();
+        fixture.app.retry_receiver(Instant::now());
+        fixture.poll_until(|app| app.session.player.ready);
+        assert_eq!(fixture.saved_name(), "音楽 Lounge");
+    }
+
+    #[test]
     fn a_sender_with_a_stopped_stream_still_requires_confirmation() {
         let mut fixture = Fixture::with_sender(true, true);
         fixture.draft_name("音楽 Lounge");
         assert!(matches!(
             fixture.app.dialog.as_ref().unwrap().mode,
-            Mode::Confirm { rename: false }
+            Mode::Confirm {
+                timing_changed: false,
+                choice: RestartChoice::Cancel
+            }
         ));
         assert_eq!(fixture.saved_name(), "Old");
     }
@@ -445,9 +614,221 @@ exec sleep 60
         let mut fixture = Fixture::with_sender(false, false);
         fs::write(fixture.directory.path().join("advertise"), "").unwrap();
         fixture.draft_name("音楽 Lounge");
-        assert!(fixture.app.dialog.as_ref().unwrap().mode == Mode::Starting);
+        assert!(fixture.app.dialog.as_ref().unwrap().mode == Mode::Starting { cancel: true });
         fixture.poll_until(|app| app.dialog.is_none());
         assert_eq!(fixture.saved_name(), "音楽 Lounge");
+    }
+
+    #[test]
+    fn playback_timing_switch_does_not_save_until_airplay_is_ready() {
+        let mut fixture = Fixture::new();
+        let hold = fixture.directory.path().join("hold-synced");
+        fs::write(&hold, "").unwrap();
+
+        fixture.app.open_settings();
+        fixture.input(Input::Activate(settings::Field::AudioMode));
+        fixture.input(Input::Activate(settings::Field::Save));
+        assert!(fixture.app.dialog.is_some());
+        assert!(fixture.app.session.player.connected);
+        assert_eq!(fixture.launches(), ["Old responsive"]);
+        assert_eq!(
+            fixture.reload_settings().saved.audio_mode,
+            AudioMode::Responsive
+        );
+
+        fixture.input(Input::Confirm(RestartChoice::Now));
+        fixture.poll_until(|app| !app.session.player.connected);
+        assert_eq!(
+            fixture.reload_settings().saved.audio_mode,
+            AudioMode::Responsive
+        );
+        fs::remove_file(fixture.directory.path().join("connected")).unwrap();
+        fs::remove_file(hold).unwrap();
+        fixture.poll_until(|app| app.dialog.is_none() && app.session.player.ready);
+        assert_eq!(fixture.launches(), ["Old responsive", "Old synced"]);
+        assert_eq!(
+            fixture.reload_settings().saved.audio_mode,
+            AudioMode::Synced
+        );
+        assert!(fixture.app.session.player.reconnect);
+
+        fixture.app.open_settings();
+        fixture.input(Input::Activate(settings::Field::AudioMode));
+        fixture.input(Input::Activate(settings::Field::Save));
+        fixture.poll_until(|app| app.dialog.is_none() && app.session.player.ready);
+        assert_eq!(
+            fixture.launches(),
+            ["Old responsive", "Old synced", "Old responsive"]
+        );
+        assert_eq!(
+            fixture.reload_settings().saved.audio_mode,
+            AudioMode::Responsive
+        );
+    }
+
+    #[test]
+    fn deferred_switch_waits_for_the_sender_to_disconnect() {
+        let mut fixture = Fixture::with_sender(true, true);
+        fixture.defer_synced();
+        assert!(fixture.app.dialog.is_none());
+        assert!(fixture.app.session.player.sender_connected);
+        assert_eq!(fixture.launches(), ["Old responsive"]);
+        assert_eq!(
+            fixture.reload_settings().saved.audio_mode,
+            AudioMode::Responsive
+        );
+
+        fixture.app.open_settings();
+        fixture.input(Input::Activate(settings::Field::View));
+        fixture.input(Input::Activate(settings::Field::Save));
+        assert!(fixture.app.dialog.is_none());
+        assert_eq!(
+            fixture.reload_settings().saved.view,
+            settings::View::Ribbons
+        );
+        assert_eq!(fixture.launches(), ["Old responsive"]);
+
+        fs::remove_file(fixture.directory.path().join("connected")).unwrap();
+        fs::write(fixture.directory.path().join("disconnect"), "").unwrap();
+        fixture.poll_until(|app| app.settings.saved.audio_mode == AudioMode::Synced);
+        assert_eq!(fixture.launches(), ["Old responsive", "Old synced"]);
+        let saved = fixture.reload_settings();
+        assert_eq!(saved.saved.audio_mode, AudioMode::Synced);
+        assert_eq!(saved.saved.view, settings::View::Ribbons);
+    }
+
+    #[test]
+    fn deferred_switch_preserves_an_open_settings_draft() {
+        let mut fixture = Fixture::new();
+        fixture.defer_synced();
+        fixture.app.open_settings();
+        fixture.input(Input::Activate(settings::Field::View));
+        fs::remove_file(fixture.directory.path().join("connected")).unwrap();
+        fs::write(fixture.directory.path().join("disconnect"), "").unwrap();
+        fixture.poll_until(|app| app.settings.saved.audio_mode == AudioMode::Synced);
+
+        assert_eq!(fixture.launches(), ["Old responsive", "Old synced"]);
+        assert_eq!(fixture.reload_settings().saved.view, settings::View::Cover);
+        let dialog = fixture.app.dialog.as_ref().unwrap();
+        assert!(dialog.mode == Mode::Edit);
+        assert!(!dialog.switch_pending);
+        assert_eq!(dialog.draft.view, settings::View::Ribbons);
+        fixture.input(Input::Activate(settings::Field::Save));
+        assert_eq!(
+            fixture.reload_settings().saved.view,
+            settings::View::Ribbons
+        );
+        assert_eq!(fixture.launches(), ["Old responsive", "Old synced"]);
+    }
+
+    #[test]
+    fn deferred_switch_leaves_a_reconnected_sender_playing() {
+        use crate::receiver::{LogEvent, LogRecord};
+        use std::{sync::mpsc, time::SystemTime};
+
+        let mut fixture = Fixture::new();
+        fixture.defer_synced();
+        let (send, logs) = mpsc::channel();
+        fixture.app.receiver.as_mut().unwrap().logs = logs;
+        let now = Instant::now();
+        for event in [LogEvent::Disconnected, LogEvent::Connected] {
+            send.send(LogRecord {
+                event,
+                received_at: now,
+                wall_time: SystemTime::now(),
+            })
+            .unwrap();
+        }
+        fixture.app.poll(now);
+        assert_eq!(fixture.launches(), ["Old responsive"]);
+        assert!(fixture.app.session.player.connected);
+        assert!(fixture.reload_settings().has_pending_receiver());
+    }
+
+    #[test]
+    fn deferred_switch_is_applied_on_relaunch() {
+        let mut fixture = Fixture::new();
+        fixture.defer_synced();
+        assert_eq!(fixture.launches(), ["Old responsive"]);
+        assert_eq!(
+            fixture.reload_settings().saved.audio_mode,
+            AudioMode::Responsive
+        );
+
+        fixture.app.reset_receiver(Instant::now());
+        fs::remove_file(fixture.directory.path().join("connected")).unwrap();
+        fixture.app = App::new(
+            fixture.reload_settings(),
+            fixture.app.executable.clone(),
+            Instant::now(),
+        )
+        .unwrap();
+        fixture.poll_until(|app| app.session.player.ready);
+        assert_eq!(fixture.launches(), ["Old responsive", "Old synced"]);
+        assert_eq!(
+            fixture.reload_settings().saved.audio_mode,
+            AudioMode::Synced
+        );
+    }
+
+    #[test]
+    fn failed_deferred_switch_restores_responsive_and_keeps_the_draft() {
+        let mut fixture = Fixture::new();
+        fs::write(fixture.directory.path().join("fail-synced"), "").unwrap();
+        fixture.defer_synced();
+        assert!(fixture.app.dialog.is_none());
+        assert_eq!(fixture.launches(), ["Old responsive"]);
+        fs::remove_file(fixture.directory.path().join("connected")).unwrap();
+        fs::write(fixture.directory.path().join("disconnect"), "").unwrap();
+        fixture.poll_until(|app| app.session.player.ready && app.dialog.is_some());
+
+        assert_eq!(
+            fixture.launches(),
+            ["Old responsive", "Old synced", "Old responsive"]
+        );
+        assert_eq!(
+            fixture.reload_settings().saved.audio_mode,
+            AudioMode::Responsive
+        );
+        let dialog = fixture.app.dialog.as_ref().unwrap();
+        assert_eq!(dialog.draft.audio_mode, AudioMode::Synced);
+        assert!(
+            dialog
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Previous receiver restored")
+        );
+        fixture.input(Input::Escape);
+        fixture.app.poll(Instant::now());
+        assert_eq!(fixture.launches().len(), 3);
+    }
+
+    #[test]
+    fn renaming_and_switching_timing_require_only_one_confirmed_restart() {
+        let mut fixture = Fixture::new();
+        fixture.app.open_settings();
+        fixture.input(Input::Activate(settings::Field::Name));
+        fixture
+            .app
+            .dialog
+            .as_mut()
+            .unwrap()
+            .insert_text("音楽 Lounge");
+        fixture.input(Input::Activate(settings::Field::AudioMode));
+        fixture.input(Input::Activate(settings::Field::Save));
+        fixture.input(Input::Enter);
+        assert!(fixture.app.session.player.connected);
+        assert_eq!(fixture.launches(), ["Old responsive"]);
+
+        fixture.input(Input::Activate(settings::Field::Save));
+        fs::write(fixture.directory.path().join("advertise"), "").unwrap();
+        fixture.input(Input::Confirm(RestartChoice::Now));
+        fixture.poll_until(|app| app.dialog.is_none() && app.session.player.ready);
+        assert_eq!(fixture.launches(), ["Old responsive", "音楽 Lounge synced"]);
+        let saved = fixture.reload_settings();
+        assert_eq!(saved.name(), "音楽 Lounge");
+        assert_eq!(saved.saved.audio_mode, AudioMode::Synced);
     }
 
     #[test]
@@ -472,7 +853,7 @@ exec sleep 60
         assert!(fixture.app.session.player.track.is_some());
 
         fixture.draft_name("音楽 Lounge");
-        fixture.input(Input::Confirm(true));
+        fixture.input(Input::Confirm(RestartChoice::Now));
         let player = &fixture.app.session.player;
         assert!(!player.connected && !player.transport);
         assert!(player.track.is_none() && player.artwork.is_none());
@@ -489,7 +870,7 @@ exec sleep 60
         for name in ["Fail", "Timeout"] {
             let mut fixture = Fixture::new();
             fixture.draft_name(name);
-            fixture.input(Input::Confirm(true));
+            fixture.input(Input::Confirm(RestartChoice::Now));
             if name == "Timeout" {
                 fixture
                     .app
@@ -519,8 +900,8 @@ exec sleep 60
         fs::create_dir(&fixture.path).unwrap();
         fs::write(fixture.directory.path().join("advertise"), "").unwrap();
         fixture.draft_name("音楽 Lounge");
-        fixture.input(Input::Confirm(true));
-        fixture.poll_until(|app| app.session.player.receiver_unavailable);
+        fixture.input(Input::Confirm(RestartChoice::Now));
+        fixture.poll_until(|app| app.session.player.receiver_error.is_some());
         assert_eq!(fixture.app.settings.name(), "Old");
         assert!(
             fixture

@@ -77,6 +77,7 @@ On Windows, the player retries if the media flyout rejects an update. Open **Set
 | `s` | Open Settings |
 | `↑` / `↓` | Scroll lyrics |
 | `[` / `]` | Delay or advance lyrics by 250 ms |
+| `r` | Retry when the AirPlay receiver is unavailable |
 | `q` | Quit and stop the receiver |
 
 The Ribbons preset uses the live AirPlay audio to rotate and warp neon trails. Spectrum shows 24 frequency bands with falling bars and peak markers. Press `v` to change the view for the current run.
@@ -85,7 +86,11 @@ The Ribbons preset uses the live AirPlay audio to rotate and warp neon trails. S
 
 Click **Settings** or press `s`. Use `Tab` and `Shift+Tab` to move between fields, `Enter` to activate a field, and `Esc` to discard the draft. Enter a speaker name of up to 50 UTF-8 bytes. Choose **Save** to apply your changes. A rename restarts AirPlay and asks for confirmation if a sender is connected. Then reconnect using the new name.
 
-If the receiver is still starting after ten seconds, open **Settings** to see the error. Choose **Save & retry** to start it again with the same name.
+**Playback timing** defaults to **Responsive** for quicker playback controls. Choose **Synced to iPhone** to align the speakers with the lyrics or video on the phone. In this mode UxPlay uses `-async`, and pause or skip can take about two seconds to be heard. [UxPlay audio-only playback](https://github.com/FDH2/UxPlay/blob/v1.73.7/README.md#after-installation)
+
+Saving a new timing mode restarts AirPlay. With an iPhone connected, choose **Switch now** for a brief interruption or **Switch after disconnect** to keep the current session playing. The player applies the queued change when the receiver is idle after disconnect, or on the next launch. Select the receiver again in Apple Music when needed. If the switch fails, the player tries to restore the previous receiver.
+
+If AirPlay fails to start or advertise within ten seconds, the player shows the error. Click **Retry** or press `r` to try again. Open Settings and select **Save & retry** to apply settings along with a retry.
 
 **Color palette** starts on **Default**. Click the field or press `Enter` to cycle through **Femboy** (soft pink and light blue), **Transgirl** (deep pink and royal blue), and **Default**. The player and visualizers preview each choice. Choose **Save** to use it in future sessions.
 
@@ -121,6 +126,8 @@ cargo +1.88.0 build --locked --release
 On Linux, run the MPRIS integration test with `dbus-run-session -- cargo +1.88.0 test --locked private_dbus_media_session -- --ignored`.
 
 Before release, stream Apple Music from an iPhone on the same network. On Linux, macOS, and Windows, rename the speaker from Settings, reconnect under the new name, and use Previous, Play/Pause, and Next. Verify audio playback, track changes, artwork, pause and seek alignment, and cleanup when the sender disconnects. Check artwork in a Kitty graphics terminal and a fallback terminal.
+
+Switch from Responsive to Synced to iPhone while playing, then reselect the speaker. Check a song with timed lyrics on the iPhone against the computer audio and verify that the visualizer follows the sound. Queue a switch back to Responsive and confirm it applies when the phone disconnects. Time the AirPlay restart and the return of audio separately.
 
 Use the packaged binaries in Windows Terminal, on an Intel Mac, on an Apple Silicon Mac, and in an MPRIS desktop session. With a DACP-capable sender, test the desktop buttons and hardware media keys while another app has focus and while Settings is open. Pause and resume on the sender, change tracks and artwork, and confirm the desktop card disappears on disconnect, rename, and quit.
 
