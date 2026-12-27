@@ -42,7 +42,7 @@ pub struct Worker {
 pub struct Desired {
     pub enabled: bool,
     pub application_id: Option<String>,
-    pub activity: Option<Playing>,
+    pub activity: Option<Activity>,
 }
 
 impl Worker {
@@ -150,7 +150,7 @@ fn run(paths: &[PathBuf], inbox: Receiver<(u64, Desired)>, report: Sender<(u64, 
     clear(&mut connection, &mut published);
 }
 
-fn clear(connection: &mut Option<Ipc>, published: &mut Option<Playing>) {
+fn clear(connection: &mut Option<Ipc>, published: &mut Option<Activity>) {
     if let Some(mut ipc) = connection.take()
         && published.take().is_some()
     {
@@ -194,7 +194,7 @@ fn socket_paths() -> Vec<PathBuf> {
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct Playing {
+pub struct Activity {
     track: Option<Track>,
     progress: Option<Progress>,
     cover: Option<String>,
@@ -206,7 +206,7 @@ enum Progress {
     Still { position: u32, duration: u32 },
 }
 
-impl Playing {
+impl Activity {
     pub fn new(track: &Track, timing: Option<Timing>, now: Instant, cover: Option<&str>) -> Self {
         let progress = timing.map(|timing| {
             // Discord's local SET_ACTIVITY request uses Unix seconds.
@@ -234,10 +234,15 @@ impl Playing {
 
     pub fn payload(&self) -> Value {
         const TEXT_LIMIT: usize = 128;
-        let mut activity = json!({ "type": 0 });
+        const LISTENING: u8 = 2;
+        const DISPLAY_DETAILS: u8 = 2;
+
+        // Discord renders the start/end timestamps as a progress bar for Listening.
+        let mut activity = json!({ "type": LISTENING });
         let Some(track) = &self.track else {
             return activity;
         };
+        activity["status_display_type"] = json!(DISPLAY_DETAILS);
         activity["details"] = json!(track.title.chars().take(TEXT_LIMIT).collect::<String>());
         if let Some(cover) = &self.cover {
             activity["assets"] = json!({ "large_image": cover });
@@ -284,8 +289,8 @@ impl Ipc {
         Ok(ipc)
     }
 
-    fn set_activity(&mut self, activity: Option<&Playing>) -> io::Result<()> {
-        let mut payload = activity.map_or(Value::Null, Playing::payload);
+    fn set_activity(&mut self, activity: Option<&Activity>) -> io::Result<()> {
+        let mut payload = activity.map_or(Value::Null, Activity::payload);
         let result = self.send_activity(&payload);
         if matches!(&result, Err(error) if error.kind() == io::ErrorKind::InvalidInput)
             && let Some(activity) = payload.as_object_mut()
@@ -438,9 +443,12 @@ mod tests {
         };
         let now = Instant::now();
         let cover = "https://archive.org/cover.jpg";
-        let one = Playing::new(&one, None, now, Some(cover));
-        let two_activity = Playing::new(&two, None, now, None);
-        let idle = Playing::default();
+        let mut player = crate::state::Player::default();
+        let wall_time = UNIX_EPOCH + Duration::from_secs(1_790_000_000);
+        player.progress(42, 210, now, wall_time);
+        let one = Activity::new(&one, player.timing, now, Some(cover));
+        let two_activity = Activity::new(&two, None, now, None);
+        let idle = Activity::default();
         update(1, true, first_id, Some(idle.clone()));
         wait_for(&worker, 1, PresenceStatus::Unavailable);
 
@@ -451,12 +459,18 @@ mod tests {
         wait_for(&worker, 1, PresenceStatus::Sharing);
         update(2, true, first_id, Some(one.clone()));
         let request = read_activity_request(&mut initial);
-        assert_eq!(request["args"]["activity"]["assets"]["large_image"], cover);
+        let activity = &request["args"]["activity"];
+        let timestamps = json!({ "start": 1_789_999_958_u64, "end": 1_790_000_168_u64 });
+        assert_eq!(activity["type"], 2);
+        assert_eq!(activity["timestamps"], timestamps);
+        assert_eq!(activity["assets"]["large_image"], cover);
         reply(
             &mut initial,
             json!({"cmd": "SET_ACTIVITY", "nonce": request["nonce"], "evt": "ERROR"}),
         );
         let fallback = activity_request(&mut initial);
+        assert_eq!(fallback["type"], 2);
+        assert_eq!(fallback["timestamps"], timestamps);
         assert_eq!(fallback["details"], "One");
         assert!(fallback.get("assets").is_none());
         wait_for(&worker, 2, PresenceStatus::Sharing);
@@ -469,10 +483,8 @@ mod tests {
         wait_for(&worker, 2, PresenceStatus::Sharing);
 
         let now = Instant::now();
-        let mut player = crate::state::Player::default();
-        let wall_time = UNIX_EPOCH + Duration::from_secs(1_790_000_000);
         player.progress(0, 210, now, wall_time);
-        let timed = Playing::new(&two, player.timing, now, None);
+        let timed = Activity::new(&two, player.timing, now, None);
         update(3, true, next_id, Some(timed));
         assert_eq!(activity_request(&mut reconnected), Value::Null);
         let mut reconnected = accept(&listener, "67890");

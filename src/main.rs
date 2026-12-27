@@ -419,8 +419,8 @@ impl Sharing {
             artwork.cover(track.filter(|_| player.discord == PresenceStatus::Sharing))
         });
         let activity = application_id.map(|_| {
-            track.map_or_else(discord::Playing::default, |track| {
-                discord::Playing::new(track, player.timing, now, cover)
+            track.map_or_else(discord::Activity::default, |track| {
+                discord::Activity::new(track, player.timing, now, cover)
             })
         });
         let desired = discord::Desired {

@@ -138,9 +138,11 @@ To override the saved ID for one launch, pass it on the command line.
 t-ui-uxplay --discord-app-id YOUR_APPLICATION_ID
 ```
 
-Sharing starts **Off** each launch. Click **Discord** or press `d` to scan for the desktop client's local IPC socket or Windows named pipe. **Sharing** means Discord IPC is connected and Rich Presence shows **Playing** with the configured application name. **Unavailable** means the app could not publish or reach Discord, or no application ID was configured. The player retries IPC while enabled. It clears the activity when sharing is turned off or the player quits.
+Sharing starts **Off** each launch. Click **Discord** or press `d` to scan for the desktop client's local IPC socket or Windows named pipe. **Sharing** means Discord IPC is connected. **Unavailable** means the app could not publish or reach Discord, or no application ID was configured. The player retries IPC while enabled. It clears the activity when sharing is turned off or the player quits.
 
-The activity card includes the song title, artist, and available timing. While connected to Discord IPC, the player sends the album and artist names to MusicBrainz to look up a public cover from the Cover Art Archive. The activity uses the application's icon while the lookup is pending, when the cover is unavailable, and when the sender disconnects. The sender's local AirPlay artwork stays on the receiver. [MusicBrainz API](https://musicbrainz.org/doc/MusicBrainz_API), [Cover Art Archive](https://musicbrainz.org/doc/Cover_Art_Archive)
+Discord shows **Listening to** followed by the song title, or the configured application name when no title is available. The activity card includes the artist and a live progress bar when AirPlay reports playback position and track length. The bar follows seeks. After three seconds without progress, the card shows the last position and total length as text until playback advances again.
+
+While connected to Discord IPC, the player sends the album and artist names to MusicBrainz to look up a public cover from the Cover Art Archive. The activity uses the application's icon while the lookup is pending, when the cover is unavailable, and when the sender disconnects. The sender's local AirPlay artwork stays on the receiver. [MusicBrainz API](https://musicbrainz.org/doc/MusicBrainz_API), [Cover Art Archive](https://musicbrainz.org/doc/Cover_Art_Archive)
 
 ## Verify
 
@@ -163,7 +165,7 @@ Press `e` during playback with the bundled receiver. Try Bass boost, adjust a ba
 
 Use the packaged binaries in Windows Terminal, on an Intel Mac, on an Apple Silicon Mac, and in an MPRIS desktop session. With a DACP-capable sender, test the desktop buttons and hardware media keys while another app has focus and while Settings is open. Pause and resume on the sender, change tracks and artwork, and confirm the desktop card disappears on disconnect, rename, and quit.
 
-With a Discord application ID and icon configured, view the Playing activity from another Discord account. Verify a catalogued album shows its cover and a track with no matching cover shows the app icon. Disconnect the sender and check that the track details clear and the app icon returns. Verify the activity clears when sharing is turned off or the receiver quits.
+With a Discord application ID and icon configured, view the **Listening** activity from another Discord account. Check the song title, artist, and progress bar. Seek in both directions, pause for at least three seconds, then resume and switch tracks. Verify a catalogued album shows its cover and a track with no matching cover shows the app icon. Disconnect the sender and check that the track details clear and the app icon returns. Verify the activity clears when sharing is turned off or the receiver quits.
 
 ## GitHub Actions
 

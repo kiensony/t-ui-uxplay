@@ -407,11 +407,11 @@ fn speaker_name_validation_counts_utf8_bytes() {
 }
 
 #[test]
-fn discord_activity_contains_song_artist_and_playing_type() {
-    let activity = discord::Playing::new(&track("One"), None, Instant::now(), None).payload();
-    assert_eq!(activity["type"], 0);
+fn discord_listening_status_uses_the_song_title_even_without_timing() {
+    let activity = discord::Activity::new(&track("One"), None, Instant::now(), None).payload();
+    assert_eq!(activity["type"], 2);
     assert!(activity.get("name").is_none());
-    assert!(activity.get("status_display_type").is_none());
+    assert_eq!(activity["status_display_type"], 2);
     assert_eq!(activity["details"], "One");
     assert_eq!(activity["state"], "Miles Davis");
     assert!(activity.get("timestamps").is_none());
@@ -420,14 +420,14 @@ fn discord_activity_contains_song_artist_and_playing_type() {
 #[test]
 fn discord_activity_uses_album_cover_when_available() {
     let cover = "https://archive.org/cover.jpg";
-    let activity = discord::Playing::new(&track("One"), None, Instant::now(), Some(cover));
+    let activity = discord::Activity::new(&track("One"), None, Instant::now(), Some(cover));
     assert_eq!(activity.payload()["assets"]["large_image"], cover);
 
-    let fallback = discord::Playing::new(&track("Two"), None, Instant::now(), None);
+    let fallback = discord::Activity::new(&track("Two"), None, Instant::now(), None);
     assert!(fallback.payload().get("assets").is_none());
     assert_eq!(
-        discord::Playing::default().payload(),
-        serde_json::json!({ "type": 0 })
+        discord::Activity::default().payload(),
+        serde_json::json!({ "type": 2 })
     );
 }
 
@@ -440,7 +440,7 @@ fn discord_progress_reanchors_after_seeks_and_holds_when_playback_stalls() {
     player.progress(42, 210, start, wall);
     player.set_track(Some(track("One")), start);
     let payload = |player: &state::Player, offset: Duration| {
-        discord::Playing::new(
+        discord::Activity::new(
             player.track.as_ref().unwrap(),
             player.timing,
             start + offset,
@@ -458,10 +458,9 @@ fn discord_progress_reanchors_after_seeks_and_holds_when_playback_stalls() {
         payload(player, offset)
     };
 
-    assert_eq!(
-        payload(&player, Duration::ZERO)["timestamps"],
-        timestamps(0, 42)
-    );
+    let listening = payload(&player, Duration::ZERO);
+    assert_eq!(listening["type"], 2);
+    assert_eq!(listening["timestamps"], timestamps(0, 42));
     assert_eq!(
         sample(&mut player, 900, 43)["timestamps"],
         timestamps(0, 42)
@@ -480,6 +479,7 @@ fn discord_progress_reanchors_after_seeks_and_holds_when_playback_stalls() {
     );
 
     let stalled = payload(&player, Duration::from_millis(4300));
+    assert_eq!(stalled["type"], 2);
     assert!(stalled.get("timestamps").is_none());
     assert_eq!(stalled["state"], "Miles Davis · 1:20 / 3:30");
 
