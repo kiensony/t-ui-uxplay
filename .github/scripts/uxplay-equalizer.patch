@@ -1,0 +1,78 @@
+--- a/renderers/CMakeLists.txt
++++ b/renderers/CMakeLists.txt
+@@ -45,2 +45,3 @@
+                                   gstreamer-app-1.0>=1.4
++                                  gio-2.0
+ )
+@@ -50,3 +51,4 @@
+              audio_renderer.c
++             tui_equalizer.c
+              video_renderer.c
+              mux_renderer.c )
+--- a/renderers/audio_renderer.c
++++ b/renderers/audio_renderer.c
+@@ -51,2 +51,4 @@
+ } audio_renderer_t ;
++void tui_watch_equalizer(GstBin *pipeline);
++
+ static audio_renderer_t *renderer_type[NFORMATS];
+@@ -168,2 +170,7 @@
+             g_string_append (launch, "level ! ");
++            /* Stock UxPlay can skip the filter when starting flat. */
++            const gchar *flat = g_getenv("TUI_UXPLAY_FLAT_EQ");
++            if (flat && gst_registry_check_feature_version(gst_registry_get(), "equalizer-nbands", 1, 0, 0)) {
++                g_string_append(launch, flat);
++            }
+             g_string_append (launch, audiosink);
+@@ -204,2 +211,3 @@
+         gst_pipeline_use_clock(GST_PIPELINE_CAST(renderer_type[i]->pipeline), clock);
++        tui_watch_equalizer(GST_BIN(renderer_type[i]->pipeline));
+         renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);
+--- /dev/null
++++ b/renderers/tui_equalizer.c
+@@ -0,0 +1,45 @@
++#include <gio/gio.h>
++#include <gst/gst.h>
++
++/* The player atomically replaces a private file with a little-endian float
++ * preamp and 16 signed gain bytes. Read it on the GLib main loop. */
++static void update_eq(GFileMonitor *monitor, GFile *file, GFile *other,
++                      GFileMonitorEvent event, GstBin *pipeline) {
++    g_autofree gchar *packet = NULL;
++    gsize size;
++    if (!g_file_load_contents(file, NULL, &packet, &size, NULL, NULL) || size != 20) return;
++    gdouble volume = GST_READ_FLOAT_LE((guint8 *)packet);
++    const gint8 *gains = (const gint8 *)(packet + 4);
++    if (!(volume > 0 && volume <= 1)) return;
++    for (int i = 0; i < 16; i++) {
++        if (gains[i] < -12 || gains[i] > 12) return;
++    }
++
++    g_autoptr(GstElement) eq = gst_bin_get_by_name(pipeline, "eq");
++    g_autoptr(GstElement) preamp = gst_bin_get_by_name(pipeline, "eq_preamp");
++    gdouble previous;
++    g_object_get(preamp, "volume", &previous, NULL);
++    if (volume < previous) g_object_set(preamp, "volume", volume, NULL);
++    for (int i = 0; i < 16; i++) {
++        g_autoptr(GObject) band = gst_child_proxy_get_child_by_index(GST_CHILD_PROXY(eq), i);
++        g_object_set(band, "gain", (gdouble)gains[i], NULL);
++    }
++    if (volume > previous) g_object_set(preamp, "volume", volume, NULL);
++}
++
++void tui_watch_equalizer(GstBin *pipeline) {
++    const gchar *path = g_getenv("TUI_UXPLAY_EQ_FILE");
++    if (!path) return;
++    g_autoptr(GstElement) eq = gst_bin_get_by_name(pipeline, "eq");
++    g_autoptr(GstElement) preamp = gst_bin_get_by_name(pipeline, "eq_preamp");
++    if (!eq || !preamp || !GST_IS_CHILD_PROXY(eq) ||
++        gst_child_proxy_get_children_count(GST_CHILD_PROXY(eq)) != 16) return;
++
++    g_autoptr(GFile) file = g_file_new_for_path(path);
++    GFileMonitor *monitor = g_file_monitor_file(file, G_FILE_MONITOR_NONE, NULL, NULL);
++    if (!monitor) return;
++    g_file_monitor_set_rate_limit(monitor, 16);
++    g_signal_connect_object(monitor, "changed", G_CALLBACK(update_eq), pipeline, 0);
++    g_object_set_data_full(G_OBJECT(pipeline), "eq-monitor", monitor, g_object_unref);
++    g_print("t-ui-uxplay: live equalizer ready\n");
++}

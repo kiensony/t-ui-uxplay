@@ -1,4 +1,5 @@
 mod colors;
+mod equalizer;
 mod lyric_layout;
 
 use crate::{
@@ -8,7 +9,9 @@ use crate::{
     state::{LyricLines, Player, PresenceStatus, Visualizer, format_time},
 };
 use colors::Colors;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use image::{DynamicImage, RgbaImage, imageops::FilterType};
 use lyric_layout::LyricLayout;
 use ratatui::{
@@ -34,6 +37,7 @@ pub struct Renderer {
     cover: Option<RgbaImage>,
     lyrics_revision: u64,
     lyrics: Option<LyricLayout>,
+    first_eq_band: usize,
 }
 
 impl Renderer {
@@ -44,6 +48,7 @@ impl Renderer {
             cover: None,
             lyrics_revision: 0,
             lyrics: None,
+            first_eq_band: 0,
         }
     }
 
@@ -72,6 +77,7 @@ pub enum Action {
     Discord,
     CycleVisualizer,
     OpenSettings,
+    OpenEqualizer,
     RetryReceiver,
     Settings(Input),
     Scroll(i8),
@@ -94,6 +100,7 @@ pub fn key_action(code: KeyCode) -> Option<Action> {
         KeyCode::Char('d') => Some(Action::Discord),
         KeyCode::Char('v') => Some(Action::CycleVisualizer),
         KeyCode::Char('s') => Some(Action::OpenSettings),
+        KeyCode::Char('e') => Some(Action::OpenEqualizer),
         KeyCode::Up => Some(Action::Scroll(-1)),
         KeyCode::Down => Some(Action::Scroll(1)),
         KeyCode::Char('[') => Some(Action::AdjustLyricSync(-LYRIC_SYNC_STEP_MS)),
@@ -117,17 +124,48 @@ pub struct Screen {
 
 struct SettingsScreen {
     area: Rect,
-    targets: [Option<(Rect, Input)>; 7],
+    targets: Vec<(Rect, Input)>,
 }
 
 impl Screen {
+    pub fn mouse(&self, event: MouseEvent, dragged_column: &mut Option<u16>) -> Option<Action> {
+        use MouseEventKind::{Down, Drag, ScrollDown, ScrollUp, Up};
+        let is_fader =
+            |action: &Action| matches!(action, Action::Settings(Input::Band(_, Some(_))));
+        match event.kind {
+            Down(MouseButton::Left) => {
+                let action = self.click(event.column, event.row);
+                *dragged_column = action
+                    .as_ref()
+                    .is_some_and(is_fader)
+                    .then_some(event.column);
+                action
+            }
+            Drag(MouseButton::Left) => self.click((*dragged_column)?, event.row).filter(is_fader),
+            Up(MouseButton::Left) => {
+                *dragged_column = None;
+                None
+            }
+            ScrollUp | ScrollDown => {
+                let Action::Settings(Input::Band(index, _)) =
+                    self.click(event.column, event.row)?
+                else {
+                    return None;
+                };
+                let step = if event.kind == ScrollUp { 1 } else { -1 };
+                Some(Action::Settings(Input::Wheel(index, step)))
+            }
+            _ => None,
+        }
+    }
+
     pub fn click(&self, x: u16, y: u16) -> Option<Action> {
         let position = Position::new(x, y);
         if let Some(modal) = &self.modal {
             if !modal.area.contains(position) {
                 return None;
             }
-            return modal.targets.iter().flatten().find_map(|&(area, input)| {
+            return modal.targets.iter().find_map(|&(area, input)| {
                 area.contains(position).then_some(Action::Settings(input))
             });
         }
@@ -158,7 +196,13 @@ impl Screen {
             return Dialog::key(key)
                 .filter(|input| {
                     key.kind == KeyEventKind::Press
-                        || matches!(input, Input::Character(_) | Input::Backspace)
+                        || matches!(
+                            input,
+                            Input::Character(_)
+                                | Input::Backspace
+                                | Input::Move(_)
+                                | Input::Adjust(_)
+                        )
                 })
                 .map(Action::Settings);
         }
@@ -204,8 +248,14 @@ pub fn draw(
     if area.is_empty() {
         return screen;
     }
+    let (dialog_width, dialog_height) =
+        if dialog.is_some_and(|d| matches!(d.mode, Mode::Equalizer { .. })) {
+            (88, 22)
+        } else {
+            (60, 16)
+        };
     if let Some(dialog) = dialog
-        && (area.width < 62 || area.height < 18)
+        && (area.width < dialog_width + 2 || area.height < dialog_height + 2)
     {
         screen.modal = Some(draw_settings(
             colors,
@@ -213,6 +263,7 @@ pub fn draw(
             dialog,
             area,
             player.receiver_error.is_some(),
+            &mut renderer.first_eq_band,
         ));
         return screen;
     }
@@ -253,8 +304,12 @@ pub fn draw(
         footer.height,
     );
     draw_transport_hint(colors, frame, player, transport_hint);
-    let help = if hints.width >= 70 {
-        "v View  ↑↓ Scroll  [ Lyrics later  ] Lyrics earlier  d Discord  q Quit"
+    let help = if hints.width >= 76 {
+        "v View  e EQ  ↑↓ Scroll  [ Lyrics later  ] Lyrics earlier  d Discord  q Quit"
+    } else if hints.width >= 70 {
+        "v View  e EQ  ↑↓ Scroll  [ Lyrics later  ] Lyrics earlier  q Quit"
+    } else if hints.width >= 54 {
+        "v View  e EQ  [ Lyrics later  ] Lyrics earlier  q Quit"
     } else if hints.width >= 48 {
         "v View  [ Lyrics later  ] Lyrics earlier  q Quit"
     } else if hints.width >= 32 {
@@ -299,10 +354,10 @@ pub fn draw(
     if let Some(dialog) = dialog {
         let area = frame.area();
         let area = Rect::new(
-            area.x + (area.width - 60) / 2,
-            area.y + (area.height - 16) / 2,
-            60,
-            16,
+            area.x + (area.width - dialog_width) / 2,
+            area.y + (area.height - dialog_height) / 2,
+            dialog_width,
+            dialog_height,
         );
         screen.modal = Some(draw_settings(
             colors,
@@ -310,6 +365,7 @@ pub fn draw(
             dialog,
             area,
             player.receiver_error.is_some(),
+            &mut renderer.first_eq_band,
         ));
         screen.cover = None;
     }
@@ -388,14 +444,36 @@ fn draw_settings(
     dialog: &Dialog,
     area: Rect,
     unavailable: bool,
+    first_eq_band: &mut usize,
 ) -> SettingsScreen {
     let mut screen = SettingsScreen {
         area,
-        targets: [None; 7],
+        targets: Vec::new(),
     };
     frame.render_widget(Clear, area);
     let content = if area.width >= 12 && area.height >= 9 {
-        let shell = card(colors, " Settings ");
+        let shell = if matches!(dialog.mode, Mode::Equalizer { .. }) {
+            let title = if area.width >= 40 {
+                " Equalizer · 16 bands "
+            } else {
+                " Equalizer "
+            };
+            let (status, color) = if dialog.live_equalizer {
+                (
+                    if area.width >= 40 {
+                        " Live preview "
+                    } else {
+                        " Live "
+                    },
+                    colors.accent,
+                )
+            } else {
+                (" On restart ", colors.muted)
+            };
+            card(colors, title).title(Line::styled(status, Style::new().fg(color)).right_aligned())
+        } else {
+            card(colors, " Settings ")
+        };
         let content = shell.inner(area);
         frame.render_widget(shell, area);
         content
@@ -418,6 +496,9 @@ fn draw_settings(
     );
     let help = u16::from(content.height >= 9);
     match dialog.mode {
+        Mode::Equalizer { .. } => {
+            equalizer::draw(colors, frame, dialog, content, first_eq_band, &mut screen);
+        }
         Mode::Edit => {
             let text_height = if content.height >= 12 { 2 } else { 1 };
             let [
@@ -426,12 +507,14 @@ fn draw_settings(
                 view,
                 palette,
                 timing,
+                eq,
                 discord,
                 notice,
                 save,
                 hints,
             ] = Layout::vertical([
                 Constraint::Length(text_height),
+                Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
@@ -498,6 +581,11 @@ fn draw_settings(
                     format!("{timing_label}  {} ›", dialog.draft.audio_mode.label()),
                     timing,
                 ),
+                (
+                    Field::Equalizer,
+                    format!("Equalizer      {} ›", dialog.draft.equalizer.preset.label()),
+                    eq,
+                ),
             ] {
                 frame.render_widget(
                     Paragraph::new(label).style(option_style(
@@ -524,22 +612,28 @@ fn draw_settings(
                 Paragraph::new("Tab/Shift+Tab · Enter · Esc").style(Style::new().fg(colors.muted)),
                 hints,
             );
-            screen.targets = [
-                (name, Field::Name),
-                (lyrics, Field::Lyrics),
-                (view, Field::View),
-                (palette, Field::Palette),
-                (timing, Field::AudioMode),
-                (discord, Field::DiscordAppId),
-                (save, Field::Save),
-            ]
-            .map(|(area, field)| (!dialog.locked(field)).then_some((area, Input::Activate(field))));
+            screen.targets.extend(
+                [
+                    (name, Field::Name),
+                    (lyrics, Field::Lyrics),
+                    (view, Field::View),
+                    (palette, Field::Palette),
+                    (timing, Field::AudioMode),
+                    (eq, Field::Equalizer),
+                    (discord, Field::DiscordAppId),
+                    (save, Field::Save),
+                ]
+                .into_iter()
+                .filter_map(|(area, field)| {
+                    (!dialog.locked(field)).then_some((area, Input::Activate(field)))
+                }),
+            );
         }
         Mode::Confirm {
-            timing_changed,
+            audio_changed,
             choice,
         } => {
-            let options = RestartChoice::options(timing_changed);
+            let options = RestartChoice::options(audio_changed);
             let [message, buttons, hints] = Layout::vertical([
                 Constraint::Fill(1),
                 Constraint::Length(options.len() as u16),
@@ -547,32 +641,29 @@ fn draw_settings(
             ])
             .areas(content);
             let name = dialog.name().trim();
-            let prompt = if timing_changed {
+            let prompt = if audio_changed {
                 let mode = dialog.draft.audio_mode.label();
+                let eq = dialog.draft.equalizer.preset.label();
                 format!(
-                    "Switch to {mode}?\nSwitching now will stop playback. Reconnect to “{name}” in Apple Music."
+                    "Switch to {mode} · {eq} EQ?\nSwitching now will stop playback. Reconnect to “{name}” in Apple Music."
                 )
             } else {
                 format!("Rename to {name}?\nThe connected sender will be disconnected.")
             };
             frame.render_widget(Paragraph::new(prompt).wrap(Wrap { trim: true }), message);
-            for (index, (&option, row)) in options
-                .iter()
-                .zip(
-                    Layout::vertical(options.iter().map(|_| Constraint::Length(1)))
-                        .split(buttons)
-                        .iter()
-                        .copied(),
-                )
-                .enumerate()
-            {
+            for (&option, row) in options.iter().zip(
+                Layout::vertical(options.iter().map(|_| Constraint::Length(1)))
+                    .split(buttons)
+                    .iter()
+                    .copied(),
+            ) {
                 let label = match option {
                     RestartChoice::Cancel => " Cancel ",
                     RestartChoice::AfterDisconnect => " Switch after disconnect ",
-                    RestartChoice::Now if timing_changed => " Switch now ",
+                    RestartChoice::Now if audio_changed => " Switch now ",
                     RestartChoice::Now => " Rename ",
                 };
-                screen.targets[index] = Some((
+                screen.targets.push((
                     dialog_button(colors, frame, row, label, choice == option),
                     Input::Confirm(option),
                 ));
@@ -680,6 +771,8 @@ fn draw_notice(colors: &Colors, frame: &mut Frame, dialog: &Dialog, unavailable:
     if lines.is_empty() && dialog.mode == Mode::Edit {
         let help = if dialog.switch_pending {
             Some("Switch queued until the iPhone disconnects.")
+        } else if dialog.focus == Field::Equalizer {
+            Some("Choose a preset or tune 16 bands from −12 to +12 dB.")
         } else if dialog.focus == Field::AudioMode {
             Some(match dialog.draft.audio_mode {
                 AudioMode::Responsive => "Hear play, pause, and skip sooner.",
@@ -1503,14 +1596,18 @@ fn settings_dialog_owns_input_and_uses_a_fullscreen_compact_layout() {
         );
         assert!(overlay.cover.is_none());
         assert_eq!(overlay.click(base.buttons[3].x, base.buttons[3].y), None);
-        for field in [Field::Palette, Field::DiscordAppId, Field::AudioMode] {
+        for field in [
+            Field::Palette,
+            Field::DiscordAppId,
+            Field::AudioMode,
+            Field::Equalizer,
+        ] {
             let (area, _) = overlay
                 .modal
                 .as_ref()
                 .unwrap()
                 .targets
                 .iter()
-                .flatten()
                 .find(|(_, input)| *input == Input::Activate(field))
                 .unwrap();
             assert!(!area.is_empty());

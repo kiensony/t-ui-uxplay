@@ -1,6 +1,7 @@
 mod app;
 mod dacp;
 mod discord;
+mod equalizer;
 mod lyrics;
 mod media;
 mod receiver;
@@ -16,7 +17,7 @@ mod acceptance;
 use anyhow::{Context, Result, bail};
 use app::App;
 use clap::Parser;
-use crossterm::event::{self, Event, MouseButton, MouseEventKind};
+use crossterm::event::{self, Event};
 use receiver::{LogEvent, Receiver};
 use settings::{Overrides, Store};
 #[cfg(unix)]
@@ -108,6 +109,7 @@ fn run_terminal(options: Options, media: media::Client) -> Result<()> {
         artwork: discord::Artwork::spawn().ok(),
         ..Sharing::default()
     };
+    let mut dragged_column = None;
     loop {
         #[cfg(unix)]
         if stop.load(Ordering::Relaxed) {
@@ -144,11 +146,13 @@ fn run_terminal(options: Options, media: media::Client) -> Result<()> {
             continue;
         }
         let action = match event::read()? {
-            Event::Key(key) => screen.key(key),
-            Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
-                screen.click(mouse.column, mouse.row)
+            Event::Key(key) => {
+                dragged_column = None;
+                screen.key(key)
             }
+            Event::Mouse(mouse) => screen.mouse(mouse, &mut dragged_column),
             Event::Resize(..) => {
+                dragged_column = None;
                 terminal.resized()?;
                 None
             }
@@ -164,6 +168,7 @@ fn run_terminal(options: Options, media: media::Client) -> Result<()> {
             Some(Action::Quit) => break,
             Some(Action::Transport(command)) => app.transport(command),
             Some(Action::OpenSettings) => app.open_settings(),
+            Some(Action::OpenEqualizer) => app.open_equalizer(),
             Some(Action::RetryReceiver) => app.retry_receiver(Instant::now()),
             Some(Action::Settings(input)) => app.settings_input(input, Instant::now()),
             Some(Action::Discord) => {
@@ -215,6 +220,7 @@ impl Session {
         let mut advertised = None;
         for log in receiver.logs.try_iter() {
             match log.event {
+                LogEvent::LiveEqualizer => receiver.live_equalizer = true,
                 LogEvent::Ready => {
                     self.player.ready = true;
                     advertised.get_or_insert(log.received_at);
@@ -627,6 +633,7 @@ mod tests {
             std::process::Command::new(&binary),
             "Test",
             settings::AudioMode::Responsive,
+            equalizer::Equalizer::default(),
         )
         .unwrap();
         let dacp = dacp::Worker::spawn().unwrap();

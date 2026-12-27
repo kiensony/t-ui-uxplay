@@ -18,7 +18,7 @@ bundle_file() {
 }
 
 # Include the audio pipeline and the plugins UxPlay checks for at startup.
-for plugin in app audioconvert audioresample autodetect coreelements directsound \
+for plugin in app audioconvert audioresample autodetect coreelements directsound equalizer \
               level libav playback videoparsersbad volume wasapi2; do
   bundle_file "$prefix/lib/gstreamer-1.0/libgst$plugin.dll" "$plugins"
 done

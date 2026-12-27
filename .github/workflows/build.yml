@@ -125,7 +125,7 @@ jobs:
             throw "The packaged UxPlay receiver did not preserve the Unicode speaker name"
           }
           foreach ($element in @('appsrc', 'audioconvert', 'audioresample', 'autoaudiosink',
-                                'avdec_aac', 'avdec_alac', 'decodebin', 'fdsink',
+                                'avdec_aac', 'avdec_alac', 'decodebin', 'equalizer-nbands', 'fdsink',
                                 'h264parse', 'level', 'queue', 'tee', 'volume', 'wasapi2sink')) {
             & "$bundle\gst-inspect-1.0.exe" --exists $element
             if ($LASTEXITCODE -ne 0) { throw "The Windows bundle is missing GStreamer element $element" }

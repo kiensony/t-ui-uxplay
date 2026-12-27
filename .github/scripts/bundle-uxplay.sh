@@ -73,6 +73,7 @@ download_checked "https://codeload.github.com/FDH2/UxPlay/tar.gz/$revision" \
 source_dir="$workspace/UxPlay-$revision"
 tar -xzf "$workspace/upstream.tar.gz" -C "$workspace"
 patch -t -N -F 0 -d "$source_dir" -p1 < "$script_dir/uxplay-flush-logs.patch"
+patch -t -N -F 0 -d "$source_dir" -p1 < "$script_dir/uxplay-equalizer.patch"
 
 if [[ "$executable" == uxplay.exe ]]; then
   # UxPlay reads narrow argv and must receive speaker names as UTF-8.
@@ -106,7 +107,8 @@ cp -L "$plist_install/$plist_library" "$destination/"
 cp "$plist_archive" "$destination/"
 cp "$plist_source/COPYING" "$destination/libplist-LICENSE"
 cp "$source_dir/LICENSE" "$destination/LICENSE"
-cp "$script_dir/bundle-uxplay.sh" "$script_dir/uxplay-flush-logs.patch" "$destination/"
+cp "$script_dir/bundle-uxplay.sh" "$script_dir/uxplay-flush-logs.patch" \
+  "$script_dir/uxplay-equalizer.patch" "$destination/"
 tar -czf "$destination/source.tar.gz" -C "$workspace" "UxPlay-$revision"
 
 if [[ "$executable" == uxplay.exe ]]; then

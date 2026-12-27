@@ -55,6 +55,14 @@ t-ui-uxplay --name "Living Room"
 
 Use `--uxplay /path/to/uxplay` to select a binary explicitly. Otherwise, the player tries the bundled copy first and then looks for `uxplay` on `PATH`. External copies use `stdbuf` on Linux or `gstdbuf` from Homebrew coreutils on macOS. The default receiver name is `t-ui-uxplay`.
 
+For a local Linux or macOS build with live EQ, install the [release workflow’s build dependencies](.github/workflows/build.yml) and run these commands from the repository root.
+
+```sh
+cargo build --locked --release
+bash .github/scripts/bundle-uxplay.sh target/release/uxplay
+./target/release/t-ui-uxplay
+```
+
 On Windows, a custom UxPlay executable needs UTF-8 command-line support for Unicode speaker names and unbuffered logs to confirm renames. The bundled executable includes both.
 
 ## Connect and control playback
@@ -74,6 +82,7 @@ On Windows, the player retries if the media flyout rejects an update. Open **Set
 | `n` | Next |
 | `d` | Toggle Discord |
 | `v` | Cycle through Cover, Ribbons, and Spectrum |
+| `e` | Open the 16-band equalizer |
 | `s` | Open Settings |
 | `↑` / `↓` | Scroll lyrics |
 | `[` / `]` | Delay or advance lyrics by 250 ms |
@@ -81,6 +90,25 @@ On Windows, the player retries if the media flyout rejects an update. Open **Set
 | `q` | Quit and stop the receiver |
 
 The Ribbons preset uses the live AirPlay audio to rotate and warp neon trails. Spectrum shows 24 frequency bands with falling bars and peak markers. Press `v` to change the view for the current run.
+
+## Equalizer
+
+Press `e` or open **Settings → Equalizer**. The EQ starts on **Flat**. It changes the sound on the receiver and feeds the same audio to Ribbons and Spectrum. Boosting a band can lower the overall level because the player leaves room for overlapping boosts to reduce clipping.
+
+| Control | Action |
+| --- | --- |
+| `Tab` / `Shift+Tab` or click ‹ / › | Step through Flat, Bass boost, Vocals, Treble boost, Rock, Acoustic, Electronic, and Custom |
+| `←` / `→` | Select a band from 25 Hz to 16.5 kHz |
+| `↑` / `↓` | Adjust by 1 dB, from −12 to +12 dB |
+| Click or drag a fader | Set the gain. Click its label to select the band. |
+| Scroll over a band | Adjust by 1 dB per step |
+| `0` | Reset the selected band to 0 dB |
+| `r` / `c` | Switch to Flat or recall your Custom curve |
+| `Enter` / `Esc` | Save or discard changes. When opened from Settings, **Done** returns to the draft. Choose **Save** there to keep it. |
+
+Adjusting a preset copies it into **Custom**. Switching presets keeps that custom curve. The bundled UxPlay supports **Live preview** while music plays. Press `Esc` to undo the preview.
+
+With a stock UxPlay executable, the editor shows **On restart**. Save to apply the EQ. If a sender is connected, choose **Switch now** and reconnect in Apple Music, or choose **Switch after disconnect** to finish listening first. The filter uses [GStreamer’s equalizer-nbands](https://gstreamer.freedesktop.org/documentation/equalizer/equalizer-nbands.html) from the Good plug-ins.
 
 ## Settings
 
@@ -125,9 +153,13 @@ cargo +1.88.0 build --locked --release
 
 On Linux, run the MPRIS integration test with `dbus-run-session -- cargo +1.88.0 test --locked private_dbus_media_session -- --ignored`.
 
+On Linux or macOS with `gst-launch-1.0` and the Good plug-ins installed, run `cargo +1.88.0 test --locked gstreamer_equalizer -- --ignored` to measure all 16 bands using silent test signals.
+
 Before release, stream Apple Music from an iPhone on the same network. On Linux, macOS, and Windows, rename the speaker from Settings, reconnect under the new name, and use Previous, Play/Pause, and Next. Verify audio playback, track changes, artwork, pause and seek alignment, and cleanup when the sender disconnects. Check artwork in a Kitty graphics terminal and a fallback terminal.
 
 Switch from Responsive to Synced to iPhone while playing, then reselect the speaker. Check a song with timed lyrics on the iPhone against the computer audio and verify that the visualizer follows the sound. Queue a switch back to Responsive and confirm it applies when the phone disconnects. Time the AirPlay restart and the return of audio separately.
+
+Press `e` during playback with the bundled receiver. Try Bass boost, adjust a band, and press `Esc`. Check that the original sound returns without interrupting playback. Save a custom curve, restart the player, and check that `r` and `c` switch between Flat and your curve. With stock UxPlay, queue an EQ change until disconnect and check the sound after reconnecting.
 
 Use the packaged binaries in Windows Terminal, on an Intel Mac, on an Apple Silicon Mac, and in an MPRIS desktop session. With a DACP-capable sender, test the desktop buttons and hardware media keys while another app has focus and while Settings is open. Pause and resume on the sender, change tracks and artwork, and confirm the desktop card disappears on disconnect, rename, and quit.
 

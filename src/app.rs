@@ -58,6 +58,7 @@ impl App {
 
     pub fn poll(&mut self, now: Instant) {
         self.poll_receiver(now);
+        self.sync_equalizer();
         // Use the current connection after draining logs. A sender that has
         // already reconnected can keep playing until it next disconnects.
         if self.receiver.is_some()
@@ -125,9 +126,54 @@ impl App {
             }
         }
         self.dialog = Some(dialog);
+        self.sync_equalizer();
     }
 
     pub fn settings_input(&mut self, input: Input, now: Instant) {
+        self.edit_settings(input, now);
+        self.sync_equalizer();
+    }
+
+    pub fn open_equalizer(&mut self) {
+        self.open_settings();
+        if let Some(dialog) = &mut self.dialog {
+            dialog.open_equalizer(true);
+        }
+    }
+
+    fn live_equalizer(&self) -> bool {
+        self.startup.is_none() && self.receiver.as_ref().is_some_and(|r| r.live_equalizer)
+    }
+
+    fn sync_equalizer(&mut self) {
+        let live = self.live_equalizer();
+        if let Some(dialog) = &mut self.dialog {
+            dialog.live_equalizer = live;
+        }
+        if !live {
+            return;
+        }
+        let mut eq = self.settings.saved.equalizer;
+        if let Some(dialog) = &self.dialog
+            && (dialog.error.is_none() || matches!(dialog.mode, Mode::Equalizer { .. }))
+        {
+            eq = dialog.draft.equalizer;
+        }
+        if let Some(receiver) = &mut self.receiver
+            && let Err(error) = receiver.update_equalizer(eq)
+        {
+            receiver.live_equalizer = false;
+            let message = format!("Live EQ unavailable. Save to restart AirPlay. {error}");
+            if let Some(dialog) = &mut self.dialog {
+                dialog.live_equalizer = false;
+                dialog.error = Some(message);
+            } else {
+                self.settings.error = Some(message);
+            }
+        }
+    }
+
+    fn edit_settings(&mut self, input: Input, now: Instant) {
         let Some(intent) = self.dialog.as_mut().and_then(|dialog| dialog.edit(input)) else {
             return;
         };
@@ -154,15 +200,19 @@ impl App {
 
         // Process connections reported while the terminal was waiting for input.
         self.poll_receiver(now);
-        let timing_changed = draft.audio_mode != self.settings.saved.audio_mode;
+        let audio_changed = draft.audio_mode != self.settings.saved.audio_mode
+            || self
+                .receiver
+                .as_ref()
+                .is_some_and(|r| r.needs_eq_restart(draft.equalizer));
         let receiver_changed =
-            timing_changed || self.settings.name_for(&draft) != self.settings.name();
+            audio_changed || self.settings.name_for(&draft) != self.settings.name();
         let defer = if receiver_changed && self.session.player.sender_connected {
             match intent {
-                Intent::Save if !self.settings.pending_matches(&draft) => {
+                Intent::Save if !self.settings.pending_matches(&draft, self.live_equalizer()) => {
                     if let Some(dialog) = &mut self.dialog {
                         dialog.mode = Mode::Confirm {
-                            timing_changed,
+                            audio_changed,
                             choice: RestartChoice::Cancel,
                         };
                     }
@@ -223,7 +273,12 @@ impl App {
             _ => &self.settings.saved,
         };
         let name = self.settings.name_for(settings);
-        match Receiver::spawn(self.executable.as_deref(), name, settings.audio_mode) {
+        match Receiver::spawn(
+            self.executable.as_deref(),
+            name,
+            settings.audio_mode,
+            settings.equalizer,
+        ) {
             Ok(receiver) => {
                 self.receiver = Some(receiver);
                 self.startup = Some(Startup { goal, deadline });
@@ -360,7 +415,7 @@ impl App {
             .then(lyrics::Worker::spawn)
             .transpose()?;
         if defer {
-            self.settings.defer_receiver(draft)?;
+            self.settings.defer_receiver(draft, self.live_equalizer())?;
         } else {
             self.settings.save(draft)?;
         }
@@ -386,6 +441,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::{
+        equalizer::Preset,
         settings::{self, AudioMode, Overrides},
         state::Track,
     };
@@ -422,10 +478,19 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         -n) name="$2"; shift ;;
         -async) mode=synced ;;
+        -as) sink="$2"; printf '%s\n' "$sink" >> sinks; shift ;;
     esac
     shift
 done
+if [ -f live-eq ]; then
+    printf '%s' "$TUI_UXPLAY_EQ_FILE" > eq-path
+    printf '%s' "$TUI_UXPLAY_FLAT_EQ" > flat-filter
+    printf 't-ui-uxplay: live equalizer ready\n'
+fi
 printf '%s %s\n' "$name" "$mode" >> launches
+case "$sink" in
+    *equalizer-nbands*) if [ -f missing-eq ]; then printf 'no element "equalizer-nbands"\n'; exit 1; fi ;;
+esac
 if [ "$mode" = synced ]; then
     if [ -f fail-synced ]; then printf 'dnssd_register_airplay failed\n'; exit 1; fi
     while [ -f hold-synced ]; do sleep 0.01; done
@@ -489,6 +554,23 @@ exec sleep 60
             self.app.settings_input(input, Instant::now());
         }
 
+        fn live() -> Self {
+            let mut fixture = Self::new();
+            fs::write(fixture.directory.path().join("live-eq"), "").unwrap();
+            fixture.app.reset_receiver(Instant::now());
+            fixture.app.start_listening(Instant::now());
+            fixture.poll_until(|app| app.session.player.ready && app.session.player.connected);
+            fixture
+        }
+
+        fn eq_values(&self) -> (f32, [i8; 16]) {
+            let path = fs::read_to_string(self.directory.path().join("eq-path")).unwrap();
+            let packet = fs::read(path).unwrap();
+            let preamp = f32::from_le_bytes(packet[..4].try_into().unwrap());
+            let gains: [u8; 16] = packet[4..].try_into().unwrap();
+            (preamp, gains.map(|value| value as i8))
+        }
+
         fn draft_name(&mut self, name: &str) {
             self.app.open_settings();
             self.app.dialog.as_mut().unwrap().draft.name = name.into();
@@ -527,6 +609,178 @@ exec sleep 60
         fixture.app.poll(Instant::now() + STARTUP_TIMEOUT);
         assert!(fixture.app.session.player.connected);
         assert!(fixture.app.session.player.ready);
+    }
+
+    #[test]
+    fn stock_receiver_defers_the_equalizer_and_applies_it_to_speakers_and_spectrum() {
+        let mut fixture = Fixture::new();
+        let sinks = fixture.directory.path().join("sinks");
+        assert!(!fs::read_to_string(&sinks).unwrap().contains("equalizer"));
+        fixture.app.open_equalizer();
+        fixture.input(Input::Move(-1));
+        fixture.input(Input::Adjust(-1));
+        fixture.input(Input::Enter);
+        assert_eq!(fixture.launches(), ["Old responsive"]);
+        assert!(matches!(
+            fixture.app.dialog.as_ref().unwrap().mode,
+            Mode::Confirm { .. }
+        ));
+        fixture.input(Input::Confirm(RestartChoice::AfterDisconnect));
+        assert!(fixture.app.dialog.is_none());
+        let saved = fixture.reload_settings();
+        assert_eq!(saved.saved.equalizer.preset, Preset::Flat);
+        assert_eq!(saved.pending_draft().unwrap().equalizer.gains()[15], -1);
+        fixture.app.open_settings();
+        fixture.input(Input::Activate(settings::Field::View));
+        fixture.input(Input::Activate(settings::Field::Save));
+        assert!(fixture.app.dialog.is_none());
+        assert_eq!(fixture.launches().len(), 1);
+        fs::remove_file(fixture.directory.path().join("connected")).unwrap();
+        fs::write(fixture.directory.path().join("disconnect"), "").unwrap();
+        fixture.poll_until(|app| app.settings.saved.equalizer.preset == Preset::Custom);
+        let saved = fixture.reload_settings();
+        assert!(!saved.has_pending_receiver());
+        assert_eq!(saved.saved.equalizer.gains()[15], -1);
+        let launches = fs::read_to_string(&sinks).unwrap();
+        let sink = launches.lines().last().unwrap();
+        let (audio, outputs) = sink.split_once("tee name=visualizer").unwrap();
+        assert!(audio.contains("equalizer-nbands") && audio.contains("num-bands=16"));
+        assert!(audio.contains("band15::gain=-1"));
+        assert!(outputs.contains("fdsink fd=0 sync=true async=false"));
+        assert!(outputs.ends_with("autoaudiosink"));
+        assert_eq!(fixture.launches().len(), 2);
+    }
+
+    #[test]
+    fn stock_receiver_skips_flat_restarts_and_recovers_from_a_missing_equalizer() {
+        let mut fixture = Fixture::new();
+        fs::write(fixture.directory.path().join("missing-eq"), "").unwrap();
+        fixture.app.open_equalizer();
+        fixture.input(Input::Character('c'));
+        fixture.input(Input::Enter);
+        assert!(fixture.app.dialog.is_none());
+        assert_eq!(
+            fixture.reload_settings().saved.equalizer.preset,
+            Preset::Custom
+        );
+        assert_eq!(fixture.launches().len(), 1);
+
+        fixture.app.open_equalizer();
+        fixture.input(Input::Adjust(1));
+        fixture.input(Input::Enter);
+        fixture.input(Input::Confirm(RestartChoice::Now));
+        fixture.poll_until(|app| app.session.player.ready && app.startup.is_none());
+        assert_eq!(fixture.launches().len(), 3);
+        let dialog = fixture.app.dialog.as_ref().unwrap();
+        assert!(
+            dialog
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("gst-plugins-good")
+        );
+        assert_eq!(dialog.draft.equalizer.gains()[0], 1);
+        assert_eq!(fixture.reload_settings().saved.equalizer.gains(), [0; 16]);
+    }
+
+    #[test]
+    fn changing_equalizer_and_timing_together_needs_only_one_restart() {
+        let mut fixture = Fixture::new();
+        fixture.app.open_settings();
+        fixture.input(Input::Activate(settings::Field::AudioMode));
+        fixture.input(Input::Activate(settings::Field::Equalizer));
+        fixture.input(Input::Tab(false));
+        fixture.input(Input::Enter);
+        fixture.input(Input::Enter);
+        fixture.input(Input::Confirm(RestartChoice::Now));
+        fixture.poll_until(|app| app.dialog.is_none() && app.session.player.ready);
+        let saved = fixture.reload_settings();
+        assert_eq!(saved.saved.equalizer.preset, Preset::BassBoost);
+        assert_eq!(saved.saved.audio_mode, AudioMode::Synced);
+        assert_eq!(fixture.launches(), ["Old responsive", "Old synced"]);
+        let sinks = fs::read_to_string(fixture.directory.path().join("sinks")).unwrap();
+        let sink = sinks.lines().last().unwrap();
+        assert!(sink.contains("band2::gain=5") && sink.contains("max-size-buffers=512"));
+    }
+
+    #[test]
+    fn live_equalizer_previews_cancels_and_saves_without_disconnecting() {
+        let mut fixture = Fixture::live();
+        let launches = fixture.launches();
+        assert!(
+            fs::read_to_string(fixture.directory.path().join("flat-filter"))
+                .unwrap()
+                .contains("equalizer-nbands")
+        );
+        fixture.app.open_equalizer();
+        fixture.input(Input::Tab(false));
+        let (preamp, bass) = fixture.eq_values();
+        assert_eq!(bass[2], 5);
+        assert!(preamp > 0.0 && preamp < 0.5);
+        assert_eq!(
+            fixture.reload_settings().saved.equalizer.preset,
+            Preset::Flat
+        );
+        fixture.input(Input::Escape);
+        assert!(fixture.app.dialog.is_none());
+        assert_eq!(fixture.eq_values(), (1.0, [0; 16]));
+
+        fixture.app.open_settings();
+        fixture.input(Input::Activate(settings::Field::Equalizer));
+        fixture.input(Input::Band(15, Some(-7)));
+        fixture.input(Input::Enter);
+        assert_eq!(fixture.eq_values().1[15], -7);
+        fixture.input(Input::Escape);
+        assert_eq!(fixture.eq_values(), (1.0, [0; 16]));
+        fixture.app.open_equalizer();
+        fixture.input(Input::Band(3, Some(-4)));
+        fixture.input(Input::Enter);
+        assert!(fixture.app.dialog.is_none());
+        assert_eq!(fixture.eq_values().1[3], -4);
+        assert_eq!(fixture.reload_settings().saved.equalizer.gains()[3], -4);
+        assert!(fixture.app.session.player.connected);
+        assert_eq!(fixture.launches(), launches);
+    }
+
+    #[test]
+    fn live_equalizer_can_change_while_timing_is_queued() {
+        let mut fixture = Fixture::live();
+        let launches = fixture.launches();
+        fixture.defer_synced();
+        fixture.app.open_equalizer();
+        fixture.input(Input::Band(1, Some(2)));
+        fixture.input(Input::Enter);
+        assert!(fixture.app.dialog.is_none());
+        assert_eq!(fixture.launches(), launches);
+        let stored = fixture.reload_settings();
+        assert_eq!(stored.saved.audio_mode, AudioMode::Responsive);
+        assert_eq!(stored.saved.equalizer.gains()[1], 2);
+        let queued = stored.pending_draft().unwrap();
+        assert_eq!(queued.audio_mode, AudioMode::Synced);
+        assert_eq!(queued.equalizer.gains()[1], 2);
+        fs::remove_file(fixture.directory.path().join("connected")).unwrap();
+        fs::write(fixture.directory.path().join("disconnect"), "").unwrap();
+        fixture.poll_until(|app| app.settings.saved.audio_mode == AudioMode::Synced);
+        assert_eq!(fixture.reload_settings().saved.equalizer.gains()[1], 2);
+    }
+
+    #[test]
+    fn live_equalizer_restores_saved_audio_if_settings_cannot_be_written() {
+        let mut fixture = Fixture::live();
+        let launches = fixture.launches();
+        fixture.app.open_equalizer();
+        fixture.input(Input::Adjust(1));
+        assert_eq!(fixture.eq_values().1[0], 1);
+        fs::remove_file(&fixture.path).unwrap();
+        fs::create_dir(&fixture.path).unwrap();
+        fixture.input(Input::Enter);
+        assert!(fixture.app.dialog.as_ref().unwrap().error.is_some());
+        assert_eq!(fixture.eq_values(), (1.0, [0; 16]));
+        fs::remove_dir(&fixture.path).unwrap();
+        fixture.input(Input::Activate(settings::Field::Save));
+        assert_eq!(fixture.eq_values().1[0], 1);
+        assert_eq!(fixture.reload_settings().saved.equalizer.gains()[0], 1);
+        assert_eq!(fixture.launches(), launches);
     }
 
     #[test]
@@ -602,7 +856,7 @@ exec sleep 60
         assert!(matches!(
             fixture.app.dialog.as_ref().unwrap().mode,
             Mode::Confirm {
-                timing_changed: false,
+                audio_changed: false,
                 choice: RestartChoice::Cancel
             }
         ));

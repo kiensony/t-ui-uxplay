@@ -1,4 +1,9 @@
-use crate::{application_id, receiver_name, state::Visualizer};
+use crate::{
+    application_id,
+    equalizer::{BANDS, Equalizer, Preset},
+    receiver_name,
+    state::Visualizer,
+};
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
@@ -106,6 +111,8 @@ pub struct Settings {
     #[serde(default)]
     pub audio_mode: AudioMode,
     #[serde(default)]
+    pub equalizer: Equalizer,
+    #[serde(default)]
     pub palette: Palette,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discord_app_id: Option<String>,
@@ -118,6 +125,7 @@ impl Default for Settings {
             online_lyrics: true,
             view: View::Cover,
             audio_mode: AudioMode::default(),
+            equalizer: Equalizer::default(),
             palette: Palette::default(),
             discord_app_id: None,
         }
@@ -126,6 +134,7 @@ impl Default for Settings {
 
 impl Settings {
     pub fn validated(mut self) -> Result<Self> {
+        self.equalizer.validate()?;
         self.name = receiver_name(&self.name).map_err(anyhow::Error::msg)?;
         self.discord_app_id = self
             .discord_app_id
@@ -174,6 +183,8 @@ struct SettingsFile {
 struct PendingReceiver {
     name: String,
     audio_mode: AudioMode,
+    #[serde(default)]
+    equalizer: Equalizer,
 }
 
 pub struct Store {
@@ -246,14 +257,18 @@ impl Store {
         })
     }
 
-    pub fn defer_receiver(&mut self, draft: Settings) -> Result<()> {
+    pub fn defer_receiver(&mut self, draft: Settings, live_equalizer: bool) -> Result<()> {
         let mut active = draft.validated()?;
         let pending_receiver = Some(PendingReceiver {
             name: active.name.clone(),
             audio_mode: active.audio_mode,
+            equalizer: active.equalizer,
         });
         active.name.clone_from(&self.saved.name);
         active.audio_mode = self.saved.audio_mode;
+        if !live_equalizer {
+            active.equalizer = self.saved.equalizer;
+        }
         self.persist(SettingsFile {
             active,
             pending_receiver,
@@ -269,13 +284,16 @@ impl Store {
         Some(Settings {
             name: pending.name.clone(),
             audio_mode: pending.audio_mode,
+            equalizer: pending.equalizer,
             ..self.saved.clone()
         })
     }
 
-    pub fn pending_matches(&self, draft: &Settings) -> bool {
+    pub fn pending_matches(&self, draft: &Settings, live_equalizer: bool) -> bool {
         self.pending_receiver.as_ref().is_some_and(|pending| {
-            pending.name == draft.name && pending.audio_mode == draft.audio_mode
+            pending.name == draft.name
+                && pending.audio_mode == draft.audio_mode
+                && (live_equalizer || pending.equalizer.gains() == draft.equalizer.gains())
         })
     }
 
@@ -327,6 +345,7 @@ fn read(path: &Path) -> Result<SettingsFile> {
             settings.active = settings.active.validated()?;
             if let Some(pending) = &mut settings.pending_receiver {
                 pending.name = receiver_name(&pending.name).map_err(anyhow::Error::msg)?;
+                pending.equalizer.validate()?;
             }
             Ok(settings)
         }
@@ -361,6 +380,7 @@ pub enum Field {
     Palette,
     DiscordAppId,
     AudioMode,
+    Equalizer,
     Save,
 }
 
@@ -372,8 +392,8 @@ pub enum RestartChoice {
 }
 
 impl RestartChoice {
-    pub fn options(timing_changed: bool) -> &'static [Self] {
-        if timing_changed {
+    pub fn options(audio_changed: bool) -> &'static [Self] {
+        if audio_changed {
             &[Self::Cancel, Self::AfterDisconnect, Self::Now]
         } else {
             &[Self::Cancel, Self::Now]
@@ -384,8 +404,13 @@ impl RestartChoice {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Edit,
+    Equalizer {
+        band: usize,
+        original: Equalizer,
+        direct: bool,
+    },
     Confirm {
-        timing_changed: bool,
+        audio_changed: bool,
         choice: RestartChoice,
     },
     Starting {
@@ -397,6 +422,10 @@ pub enum Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
     Tab(bool),
+    Move(i8),
+    Adjust(i8),
+    Wheel(usize, i8),
+    Band(usize, Option<i8>),
     Enter,
     Escape,
     Character(char),
@@ -420,6 +449,7 @@ pub struct Dialog {
     pub error: Option<String>,
     pub media_error: Option<String>,
     pub switch_pending: bool,
+    pub live_equalizer: bool,
     pub text_selected: bool,
     overrides: Overrides,
 }
@@ -433,6 +463,7 @@ impl Dialog {
             error: store.error.clone(),
             media_error: None,
             switch_pending: store.has_pending_receiver(),
+            live_equalizer: false,
             text_selected: true,
             overrides: store.overrides.clone(),
         };
@@ -458,7 +489,9 @@ impl Dialog {
             Field::Name => self.overrides.name.is_some(),
             Field::Lyrics => self.overrides.no_online_lyrics,
             Field::DiscordAppId => self.overrides.discord_app_id.is_some(),
-            Field::View | Field::Palette | Field::AudioMode | Field::Save => false,
+            Field::View | Field::Palette | Field::AudioMode | Field::Equalizer | Field::Save => {
+                false
+            }
         }
     }
 
@@ -469,6 +502,7 @@ impl Dialog {
             Field::View,
             Field::Palette,
             Field::AudioMode,
+            Field::Equalizer,
             Field::DiscordAppId,
             Field::Save,
         ]
@@ -484,6 +518,10 @@ impl Dialog {
             (KeyCode::Tab, KeyModifiers::NONE) => Some(Input::Tab(false)),
             (KeyCode::Enter, KeyModifiers::NONE) => Some(Input::Enter),
             (KeyCode::Esc, KeyModifiers::NONE) => Some(Input::Escape),
+            (KeyCode::Left, KeyModifiers::NONE) => Some(Input::Move(-1)),
+            (KeyCode::Right, KeyModifiers::NONE) => Some(Input::Move(1)),
+            (KeyCode::Up, KeyModifiers::NONE) => Some(Input::Adjust(1)),
+            (KeyCode::Down, KeyModifiers::NONE) => Some(Input::Adjust(-1)),
             (KeyCode::Backspace, KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                 Some(Input::Backspace)
             }
@@ -497,15 +535,70 @@ impl Dialog {
         }
     }
 
+    pub fn open_equalizer(&mut self, direct: bool) {
+        if self.mode == Mode::Edit {
+            self.focus = Field::Equalizer;
+            self.mode = Mode::Equalizer {
+                band: 0,
+                original: self.draft.equalizer,
+                direct,
+            };
+        }
+    }
+
     pub fn edit(&mut self, input: Input) -> Option<Intent> {
         match self.mode {
+            Mode::Equalizer {
+                mut band,
+                original,
+                direct,
+            } => {
+                let eq = &mut self.draft.equalizer;
+                match input {
+                    Input::Escape => {
+                        *eq = original;
+                        self.mode = Mode::Edit;
+                        return direct.then_some(Intent::Dismiss);
+                    }
+                    Input::Enter => {
+                        self.mode = Mode::Edit;
+                        self.focus = Field::Save;
+                        return direct.then_some(Intent::Save);
+                    }
+                    Input::Move(step) => {
+                        band = (band as i8 + step).rem_euclid(BANDS as i8) as usize
+                    }
+                    Input::Adjust(step) => eq.set(band, eq.gains()[band] + step),
+                    Input::Wheel(index, step) if index < BANDS => {
+                        band = index;
+                        eq.set(band, eq.gains()[band] + step);
+                    }
+                    Input::Band(index, gain) if index < BANDS => {
+                        band = index;
+                        if let Some(gain) = gain {
+                            eq.set(band, gain);
+                        }
+                    }
+                    Input::Tab(back) => eq.preset = eq.preset.cycle(back),
+                    Input::Character('r') => eq.preset = Preset::Flat,
+                    Input::Character('c') => eq.preset = Preset::Custom,
+                    Input::Character('0') => eq.set(band, 0),
+                    _ => {}
+                }
+                self.mode = Mode::Equalizer {
+                    band,
+                    original,
+                    direct,
+                };
+                None
+            }
             _ if input == Input::Escape => Some(Intent::Dismiss),
             Mode::Starting { .. } | Mode::Restoring => None,
             Mode::Confirm {
-                timing_changed,
+                audio_changed,
                 choice,
             } => {
-                let options = RestartChoice::options(timing_changed);
+                let options = RestartChoice::options(audio_changed);
                 let selection = match input {
                     Input::Enter => choice,
                     Input::Confirm(selection) if options.contains(&selection) => selection,
@@ -516,7 +609,7 @@ impl Dialog {
                             .unwrap_or(0);
                         let offset = if back { options.len() - 1 } else { 1 };
                         self.mode = Mode::Confirm {
-                            timing_changed,
+                            audio_changed,
                             choice: options[(index + offset) % options.len()],
                         };
                         return None;
@@ -613,6 +706,7 @@ impl Dialog {
             Field::View => self.draft.view = self.draft.view.next(),
             Field::Palette => self.draft.palette = self.draft.palette.next(),
             Field::AudioMode => self.draft.audio_mode = self.draft.audio_mode.next(),
+            Field::Equalizer => self.open_equalizer(false),
             Field::Save => return Some(Intent::Save),
         }
         None
@@ -622,6 +716,81 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_settings_start_flat_and_remember_all_sixteen_custom_gains() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"name":"Home","online_lyrics":false,"view":"cover"}"#,
+        )
+        .unwrap();
+        let mut store = Store::open(Ok(path.clone()), Overrides::default());
+        assert!(store.error.is_none());
+        let mut draft = serde_json::to_value(&store.saved).unwrap();
+        assert_eq!(draft["equalizer"]["preset"], "flat");
+        let gains = [-12, -10, -8, -6, -4, -2, -1, 0, 1, 2, 3, 4, 6, 8, 10, 12];
+        draft["equalizer"] = serde_json::json!({"preset":"custom", "custom":gains});
+        store
+            .save(serde_json::from_value(draft.clone()).unwrap())
+            .unwrap();
+        let reloaded = Store::open(Ok(path), Overrides::default());
+        assert_eq!(serde_json::to_value(&reloaded.saved).unwrap(), draft);
+        for gain in [-13, 13] {
+            draft["equalizer"]["custom"][15] = gain.into();
+            assert!(
+                store
+                    .save(serde_json::from_value(draft.clone()).unwrap())
+                    .is_err()
+            );
+        }
+        assert_eq!(store.saved, reloaded.saved);
+    }
+
+    #[test]
+    fn equalizer_edits_a_copy_of_the_preset_and_keeps_custom_when_browsing() {
+        use crate::equalizer::Preset;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Ok(dir.path().join("settings.json")), Overrides::default());
+        let mut dialog = Dialog::new(&store);
+        dialog.edit(Input::Activate(Field::Equalizer));
+        assert_eq!(dialog.draft.equalizer.gains(), [0; 16]);
+        dialog.edit(Input::Tab(false));
+        let bass = dialog.draft.equalizer;
+        assert_eq!(bass.preset, Preset::BassBoost);
+        assert!(bass.gains()[2] > bass.gains()[9]);
+        let mut expected = bass.gains();
+        for i in 0..16 {
+            dialog.edit(Input::Adjust(1));
+            expected[i] += 1;
+            assert_eq!(dialog.draft.equalizer.gains(), expected);
+            dialog.edit(Input::Move(1));
+        }
+        assert_eq!(dialog.draft.equalizer.preset, Preset::Custom);
+        dialog.edit(Input::Tab(false));
+        assert_eq!(dialog.draft.equalizer.gains(), [0; 16]);
+        dialog.edit(Input::Tab(true));
+        assert_eq!(dialog.draft.equalizer.gains(), expected);
+        for _ in 0..30 {
+            dialog.edit(Input::Adjust(-1));
+        }
+        assert_eq!(dialog.draft.equalizer.gains()[0], -12);
+        dialog.edit(Input::Move(-1));
+        for _ in 0..30 {
+            dialog.edit(Input::Adjust(1));
+        }
+        assert_eq!(dialog.draft.equalizer.gains()[15], 12);
+        assert_eq!(dialog.edit(Input::Enter), None);
+        assert!(dialog.mode == Mode::Edit);
+        let custom = dialog.draft.equalizer;
+        dialog.edit(Input::Activate(Field::Equalizer));
+        dialog.edit(Input::Character('r'));
+        assert_eq!(dialog.draft.equalizer.gains(), [0; 16]);
+        assert_eq!(dialog.edit(Input::Escape), None);
+        assert_eq!(dialog.draft.equalizer, custom);
+        assert_eq!(store.saved.equalizer, Equalizer::default());
+    }
 
     #[test]
     fn audio_mode_survives_reload_and_defaults_to_responsive_in_older_files() {
@@ -734,6 +903,7 @@ mod tests {
                 online_lyrics: true,
                 view: View::Ribbons,
                 audio_mode: AudioMode::Responsive,
+                equalizer: Equalizer::default(),
                 palette: Palette::default(),
                 discord_app_id: Some("12345".into()),
             })

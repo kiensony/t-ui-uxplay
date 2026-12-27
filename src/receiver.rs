@@ -1,4 +1,10 @@
-use crate::{dacp::Credentials, settings::AudioMode, spectrum, state::Track};
+use crate::{
+    dacp::Credentials,
+    equalizer::{BANDS, Equalizer},
+    settings::AudioMode,
+    spectrum,
+    state::Track,
+};
 use anyhow::{Context, Result};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 #[cfg(windows)]
@@ -32,20 +38,33 @@ pub struct Receiver {
     pub logs: Inbox<LogRecord>,
     pub exports: Exports,
     pub spectrum: spectrum::Monitor,
-    _directory: TempDir,
+    pub live_equalizer: bool,
+    gains: [i8; BANDS],
+    directory: TempDir,
 }
 
 impl Receiver {
-    pub fn spawn(executable: Option<&Path>, name: &str, audio_mode: AudioMode) -> Result<Self> {
+    pub fn spawn(
+        executable: Option<&Path>,
+        name: &str,
+        audio_mode: AudioMode,
+        equalizer: Equalizer,
+    ) -> Result<Self> {
         let player = std::env::current_exe().ok();
         Self::start(
             receiver_command(executable, player.as_deref()),
             name,
             audio_mode,
+            equalizer,
         )
     }
 
-    pub(crate) fn start(mut command: Command, name: &str, audio_mode: AudioMode) -> Result<Self> {
+    pub(crate) fn start(
+        mut command: Command,
+        name: &str,
+        audio_mode: AudioMode,
+        equalizer: Equalizer,
+    ) -> Result<Self> {
         let mut builder = tempfile::Builder::new();
         builder.prefix("t-ui-uxplay-");
         #[cfg(unix)]
@@ -63,9 +82,21 @@ impl Receiver {
             AudioMode::Responsive => "max-size-buffers=8",
             AudioMode::Synced => "max-size-buffers=512 max-size-time=3000000000",
         };
+        // Process the stereo signal before splitting off the mono visualizer.
         // UxPlay appends its clock sync setting to the last sink in this pipeline.
+        let gains = equalizer.gains();
+        command.env("TUI_UXPLAY_EQ_FILE", directory.path().join("equalizer"));
+        let filter = if gains == [0; BANDS] {
+            // The bundled receiver inserts a bypassed filter for live editing.
+            // A stock receiver keeps its original pipeline and plugin requirements.
+            command.env("TUI_UXPLAY_FLAT_EQ", equalizer_filter(equalizer));
+            String::new()
+        } else {
+            command.env_remove("TUI_UXPLAY_FLAT_EQ");
+            equalizer_filter(equalizer)
+        };
         let sink = format!(
-            "tee name=visualizer \
+            "{filter}tee name=visualizer \
              visualizer. ! queue leaky=downstream {visualizer_queue} ! audioconvert ! audioresample \
              ! audio/x-raw,format=S16LE,layout=interleaved,channels=1,rate={} \
              ! fdsink fd=0 sync=true async=false \
@@ -115,13 +146,53 @@ impl Receiver {
             logs,
             exports,
             spectrum,
-            _directory: directory,
+            live_equalizer: false,
+            gains,
+            directory,
         })
     }
 
     pub fn exit_status(&mut self) -> io::Result<Option<ExitStatus>> {
         self.child.try_wait()
     }
+
+    pub fn needs_eq_restart(&self, eq: Equalizer) -> bool {
+        !self.live_equalizer && self.gains != eq.gains()
+    }
+
+    pub fn update_equalizer(&mut self, eq: Equalizer) -> io::Result<()> {
+        use std::io::Write;
+        let gains = eq.gains();
+        if !self.live_equalizer || self.gains == gains {
+            return Ok(());
+        }
+        // Keep this packet in sync with uxplay-equalizer.patch. Rename only
+        // after the complete preamp and gain vector have been written.
+        let mut file = tempfile::NamedTempFile::new_in(self.directory.path())?;
+        file.write_all(&(eq.preamp() as f32).to_le_bytes())?;
+        file.write_all(&gains.map(|db| db as u8))?;
+        file.persist(self.directory.path().join("equalizer"))?;
+        self.gains = gains;
+        Ok(())
+    }
+}
+
+fn equalizer_filter(eq: Equalizer) -> String {
+    use std::fmt::Write;
+    // Use peak filters on the two outer bands as well, so their gain is at
+    // the displayed frequency. Keep the preamp separate from AirPlay volume.
+    let mut filter = format!(
+        "audioconvert ! audio/x-raw,format=F32LE ! volume name=eq_preamp volume={:.8} \
+         ! equalizer-nbands name=eq num-bands={BANDS} band0::type=peak band15::type=peak",
+        eq.preamp(),
+    );
+    for (index, gain) in eq.gains().into_iter().enumerate() {
+        if gain != 0 {
+            write!(filter, " band{index}::gain={gain}").unwrap();
+        }
+    }
+    filter.push_str(" ! audioconvert ! ");
+    filter
 }
 
 fn receiver_command(executable: Option<&Path>, player: Option<&Path>) -> Command {
@@ -196,6 +267,7 @@ impl Drop for Receiver {
 #[derive(Debug, PartialEq, Eq)]
 pub enum LogEvent {
     Ready,
+    LiveEqualizer,
     Connected,
     StreamStarted,
     StreamStopped,
@@ -244,6 +316,14 @@ pub fn read_log(input: impl Read, send: Sender<LogRecord>) -> io::Result<()> {
 }
 
 pub fn parse_log(line: &str) -> Option<LogEvent> {
+    if line == "t-ui-uxplay: live equalizer ready" {
+        return Some(LogEvent::LiveEqualizer);
+    }
+    if line.contains(r#"no element "equalizer-nbands""#) {
+        return Some(LogEvent::Diagnostic(
+            "Missing GStreamer equalizer. Install gst-plugins-good or set the EQ to Flat.".into(),
+        ));
+    }
     if let Some((_, position)) = line.split_once("audio progress (min:sec):") {
         let (position, rest) = position.split_once("; remaining:")?;
         let (_, length) = rest.split_once("; track length")?;
@@ -460,6 +540,61 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires gst-launch-1.0 and the GStreamer Good plug-ins"]
+    fn gstreamer_equalizer_changes_each_displayed_frequency() {
+        fn measured_db(eq: Equalizer, hz: u16) -> f64 {
+            // Capture one second of stereo audio in memory without opening a sound device.
+            let pipeline = format!(
+                "audiotestsrc samplesperbuffer=4410 num-buffers=10 freq={hz} volume=0.7 \
+                 ! audio/x-raw,rate=44100,format=F32LE,channels=2 ! {} \
+                 audio/x-raw,format=F32LE ! fdsink fd=1",
+                equalizer_filter(eq)
+            );
+            let capture = Command::new("gst-launch-1.0")
+                .arg("-q")
+                .args(pipeline.split_whitespace())
+                .output()
+                .unwrap();
+            assert!(
+                capture.status.success(),
+                "{}",
+                String::from_utf8_lossy(&capture.stderr)
+            );
+            assert_eq!(capture.stdout.len(), 44_100 * 2 * 4);
+            // Let low-frequency filters settle, then compare power with the input sine.
+            let power: f64 = capture.stdout[44_100 * 4..]
+                .chunks_exact(4)
+                .map(|s| f64::from(f32::from_le_bytes(s.try_into().unwrap())).powi(2))
+                .sum();
+            10.0 * (power / 44_100.0 / (0.7 * 0.7 / 2.0)).log10()
+        }
+
+        let mut boosted = Equalizer::default();
+        for band in 0..BANDS {
+            let mut eq = Equalizer::default();
+            eq.set(band, -12);
+            let hz = crate::equalizer::frequency(band);
+            let db = measured_db(eq, hz);
+            assert!(
+                (db + 12.0).abs() < 0.2,
+                "band {band} at {hz} Hz measured {db} dB"
+            );
+            boosted.set(band, 12);
+        }
+        assert!(measured_db(boosted, 6955) <= 0.0);
+    }
+
+    #[test]
+    fn missing_equalizer_diagnostic_explains_how_to_recover() {
+        let Some(LogEvent::Diagnostic(message)) = parse_log(r#" no element "equalizer-nbands""#)
+        else {
+            panic!("missing the GStreamer equalizer error");
+        };
+        assert!(message.contains("Flat") && message.contains("plugins-good"));
+    }
+
     #[test]
     fn chooses_the_bundled_receiver_unless_overridden() {
         let directory = tempfile::tempdir().unwrap();
@@ -524,9 +659,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn receiver_export_directory_is_owner_only_and_removed_on_drop() {
-        let receiver =
-            Receiver::start(Command::new("/usr/bin/true"), "Test", AudioMode::Responsive).unwrap();
-        let path = receiver._directory.path().to_owned();
+        let receiver = Receiver::start(
+            Command::new("/usr/bin/true"),
+            "Test",
+            AudioMode::Responsive,
+            Equalizer::default(),
+        )
+        .unwrap();
+        let path = receiver.directory.path().to_owned();
         let permissions = fs::metadata(&path).unwrap().permissions();
         assert_eq!(permissions.mode() & 0o077, 0);
         drop(receiver);
@@ -569,7 +709,8 @@ mod tests {
     fn changing_senders_discards_progress_queued_before_discovery_of_the_new_sender() {
         let mut command = Command::new("sh");
         command.args(["-c", "exec sleep 30"]);
-        let mut receiver = Receiver::start(command, "Test", AudioMode::Responsive).unwrap();
+        let mut receiver =
+            Receiver::start(command, "Test", AudioMode::Responsive, Equalizer::default()).unwrap();
         let (send, logs) = mpsc::channel();
         receiver.logs = logs;
         let now = Instant::now();
