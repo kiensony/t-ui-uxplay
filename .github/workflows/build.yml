@@ -148,6 +148,13 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: dbus-run-session -- cargo +"$RUST_VERSION" test --locked --target "$TARGET" private_dbus_media_session -- --ignored
 
+      - name: Include the README and screenshots
+        shell: bash
+        run: |
+          mkdir -p package/assets
+          cp README.md package/
+          cp -R assets/screenshots package/assets/
+
       - name: Package the Unix binary
         if: runner.os != 'Windows'
         shell: bash
@@ -156,13 +163,12 @@ jobs:
         run: |
           mkdir -p dist
           install -m 755 "target/$TARGET/release/t-ui-uxplay" package/t-ui-uxplay
-          cp README.md package/
           package/t-ui-uxplay --version
           if [[ "$RUNNER_OS" == macOS ]]; then
             plutil -lint assets/Info.plist
             otool -l package/t-ui-uxplay | grep -F 'sectname __info_plist'
           fi
-          tar -czf "dist/t-ui-uxplay-$TARGET.tar.gz" -C package README.md t-ui-uxplay uxplay
+          tar -czf "dist/t-ui-uxplay-$TARGET.tar.gz" -C package README.md assets t-ui-uxplay uxplay
 
       - name: Package the Windows binary
         if: runner.os == 'Windows'
@@ -170,12 +176,12 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          Copy-Item "target/$env:TARGET/release/t-ui-uxplay.exe", README.md -Destination package
+          Copy-Item "target/$env:TARGET/release/t-ui-uxplay.exe" -Destination package
           $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
           & ./package/t-ui-uxplay.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Path dist | Out-Null
-          Compress-Archive -LiteralPath package/t-ui-uxplay.exe, package/README.md, package/uxplay -DestinationPath "dist/t-ui-uxplay-$env:TARGET.zip"
+          Compress-Archive -LiteralPath package/t-ui-uxplay.exe, package/README.md, package/assets, package/uxplay -DestinationPath "dist/t-ui-uxplay-$env:TARGET.zip"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
